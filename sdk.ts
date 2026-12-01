@@ -97,6 +97,7 @@ const graph = await load<typeof import('@z1/graph')>('graph')
 const subagent = await load<typeof import('@z1/subagent')>('subagent')
 const node = await load<typeof import('@z1/node')>('node')
 const nodeHost = await load<typeof import('@z1/node-host')>('node-host')
+const mcp = await load<typeof import('@z1/mcp')>('mcp')
 
 export const { createRuntime, loadRuntimeConfig } = bootstrap
 export const { buildAgentGraph } = agent
@@ -104,7 +105,9 @@ export const { runGraph } = runtime
 export const {
   checkImageParts, isVisionModel, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN, MAX_TURN_IMAGE_BYTES, visionRefusal,
 } = node
-export const { readImageBytes, readImageFile } = nodeHost
+export const { baseProcessEnv, readImageBytes, readImageFile } = nodeHost
+export const { McpSession, mapToolResult } = mcp
+export type { McpServerSpec } from '@z1/mcp'
 export const { graphDigest } = graph
 export const { SessionClearedError, SessionTooNewError, createSessionStore, findRepoRoot } = bootstrap
 export const { resolveSessionRoot } = bootstrap

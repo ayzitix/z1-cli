@@ -23,6 +23,7 @@ import {
 // A known tool gets a capitalised verb, not its id.
 assert.equal(toolVerb('read'), 'Read')
 assert.equal(toolVerb('web.search'), 'Search', 'a namespaced tool reads as the operation')
+assert.equal(toolVerb('social.search'), 'Social media search')
 assert.equal(toolVerb('web.fetch'), 'Fetch')
 assert.equal(toolVerb('git.status'), 'Git status')
 assert.equal(toolVerb('apply_patch'), 'Patch')

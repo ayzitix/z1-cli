@@ -143,7 +143,7 @@ const windowScreenshot: ToolSchema = {
 
 export const windowToolSchemas: readonly ToolSchema[] = process.platform === 'win32' ? [windowScreenshot] : []
 
-async function screenshotDirectory(workspace: string): Promise<string> {
+export async function screenshotDirectory(workspace: string): Promise<string> {
   let directory = await realpath(workspace)
   for (const name of ['.z1', 'screenshots']) {
     directory = join(directory, name)

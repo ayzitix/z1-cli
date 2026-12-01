@@ -7,15 +7,14 @@
  * 1. a call is a verb and its target (`Read package.json`), never argument JSON;
  * 2. a result says what came back (`Read 7 lines`), not how long it took;
  * 3. a failure names the code and the sentence, not the absolute path;
- * 4. the user's own words carry `❯`, not a full-width grey bar.
+ * 4. the user's own words carry `❯` and a band that follows the terminal width.
  */
 
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
 import { shortError } from '../view.ts'
 import { callLine, resultSummary } from '../tool-label.ts'
+import { changedTerminalRows, layoutTranscriptLine, userTranscriptLines, wrapTranscriptText } from '../transcript.ts'
+import { displayCells, stripAnsi } from '../width.ts'
 
 // --------------------------- failures
 
@@ -61,19 +60,27 @@ assert.equal(shortError('  exit   1  '), 'exit 1', 'runs of whitespace collapse'
 
 // --------------------------- the user's own words
 
-// The prompt keeps a full-width tinted band: it is the one row that is not the
-// agent talking, and the band is what makes a long transcript scannable. `❯`
-// sits in front of it, so the marker survives a pipe (where the band cannot be
-// drawn) and a theme that renders the background faintly.
 {
-  const source = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf8')
-  assert.match(source, /\? '❯ ' : '  '/, 'the live prompt is marked with ❯')
-  assert.match(source, /paint\('48;5;237', bar\)/, 'the live prompt is a full-width band')
-  assert.match(source, /padTo\(line, Math\.max\(1, terminalColumns\(\) - 1\)\)/, 'the band spans the row')
-  // A reopened session must look like the one that produced it.
-  const stored = source.slice(source.indexOf('const printStoredUser'))
-  assert.match(stored.slice(0, 600), /48;5;237/, 'the stored prompt draws the same band')
-  assert.match(stored.slice(0, 600), /'❯ ' : '  '/, 'and the same marker')
+  const lines = userTranscriptLines('Перевір 日本語\r\nAnother row')
+  assert.deepEqual(lines.map((line) => line.user), ['❯ Перевір 日本語', '  Another row'])
+  for (const width of [6, 28, 110]) {
+    const rows = lines.flatMap((line) => layoutTranscriptLine(line, width, true))
+    assert.ok(rows.every((row) => row.startsWith('\x1b[48;5;237m') && row.endsWith('\x1b[0m')))
+    assert.ok(rows.every((row) => displayCells(row) === width))
+    assert.match(stripAnsi(rows[0]!), /^❯ /)
+    if (width === 6) assert.ok(rows.length > 2)
+    else assert.equal(rows.length, 2)
+  }
+  assert.deepEqual(layoutTranscriptLine(lines[0]!, 110, false), ['❯ Перевір 日本語'])
+  assert.deepEqual(wrapTranscriptText('1234\t世界\x08\rnext', 7), ['1234   ', '世界nex', 't'])
+  assert.deepEqual(wrapTranscriptText('\x1b[36mlong row\x1b[0m', 4), ['\x1b[36mlong', '\x1b[36m row\x1b[0m'])
+}
+
+{
+  const previous = ['reply so far', '┌──────────┐', '│ my draft │', '└──────────┘']
+  const next = ['reply grows', ...previous.slice(1)]
+  assert.equal(changedTerminalRows(previous, next, 20, 8), '\x1b[8;1H\x1b[0mreply grows\x1b[0m\x1b[K')
+  assert.equal(changedTerminalRows(next, next, 20, 8), '')
 }
 
 // The exact complaint that started this work: `read({"path":"a.ts"})`.

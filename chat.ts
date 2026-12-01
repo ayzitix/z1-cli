@@ -70,7 +70,8 @@ import { languageHintText } from './language.ts'
 import { ensureWebSearch, stopWebSearch, webSearchStatus } from './web-service.ts'
 import type { WebStatus } from './web-service.ts'
 import { restArguments, splitCommandAndPrompt, splitUnknownCommand } from './input.ts'
-import { charCells, clip, displayCells, fit, stripAnsi } from './width.ts'
+import { clip, displayCells, fit, stripAnsi } from './width.ts'
+import { changedTerminalRows, layoutTranscriptLine, userTranscriptLines, wrapTranscriptText, type TranscriptLine } from './transcript.ts'
 import {
   composerRowWithCursor,
   composerTextWidth,
@@ -84,6 +85,7 @@ import { type ToolState } from './tool-policy.ts'
 import { ToolState as ToolStore } from './tool-state.ts'
 import { activeSkillText, listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
 import { checkDraftImages, readAttachment, readClipboard, storeDraftImage, windowToolSchemas, withWindowScreenshot } from './images.ts'
+import { BrowserSession, browserToolSchemas } from './browser.ts'
 import type { DraftImage } from './images.ts'
 import { composeSubagentService } from './subagent-host.ts'
 import { notifyLauncher, rebootSchema, withReboot } from './reboot.ts'
@@ -137,9 +139,15 @@ import { resolveViewMode, saveViewPreference } from './view-prefs.ts'
 
 // Keep the console clean: service-selection info goes to stderr from the SDK.
 const stderrWrite = process.stderr.write.bind(process.stderr)
+let terminalDiagnostic: ((text: string) => void) | undefined
 process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
   const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString()
-  if (text.startsWith('z1: [info] service ')) return true
+  if (text.startsWith('z1: [info] service ') || terminalDiagnostic !== undefined) {
+    if (!text.startsWith('z1: [info] service ')) terminalDiagnostic?.(text)
+    const callback = rest.find((arg): arg is () => void => typeof arg === 'function')
+    if (callback !== undefined) process.nextTick(callback)
+    return true
+  }
   return (stderrWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
 }) as typeof process.stderr.write
 
@@ -277,6 +285,8 @@ interface Tail {
   stream(text: string): void
   /** Commit the open line, then `line` as its own row. */
   print(line: string): void
+  /** Commit a user message whose band follows the transcript width. */
+  printUser(text: string): void
   /** Commit an open streamed line without adding a row of its own. */
   breakLine(): void
   /** Commit whatever is buffered and repaint the last frame. */
@@ -284,7 +294,7 @@ interface Tail {
   /** Repaint the composer (or, without one, the status line). */
   idle(): void
   /** Forget the cached frame, e.g. after a status change. */
-  repaint(): void
+  repaint(resetScreen?: boolean): void
   /** Wipe the visible transcript (and, natively, the scrollback) and repaint the banner. */
   clear(): void
   /** Banner builder, rerun at the new width after a resize clears the view. */
@@ -351,7 +361,7 @@ const restoreTerminal = (): void => {
     // the tail exists (or after it stopped being live) and is a no-op otherwise.
     leaveAppScreen()
     if (stdin.isTTY) stdin.setRawMode(false)
-    writeSync(stdout.fd, '\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?2004l\x1b[r\r')
+    writeSync(stdout.fd, '\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?2004l\x1b[r\r')
     if (terminalGuard !== undefined) {
       unlinkSync(terminalGuard)
       terminalGuard = undefined
@@ -518,7 +528,7 @@ class Composer {
   private buffer = ''
   private escTimer: NodeJS.Timeout | undefined
   private closed = false
-  private readonly onChange: () => void
+  private readonly onChange: (resetScreen?: boolean) => void
   private readonly onLine: (line: string, images?: readonly DraftImage[]) => void
   private readonly onAbort: () => void
   private readonly onExit: () => void
@@ -533,7 +543,7 @@ class Composer {
   private readonly scroll: ((kind: ScrollKind) => boolean) | undefined
 
   constructor(options: {
-    onChange: () => void
+    onChange: (resetScreen?: boolean) => void
     onLine: (line: string, images?: readonly DraftImage[]) => void
     onAbort: () => void
     onExit: () => void
@@ -1885,8 +1895,7 @@ class Composer {
   }
 
   private clearScreen(): void {
-    stdout.write('\x1b[2J\x1b[H')
-    this.onChange()
+    this.onChange(true)
   }
 
   /**
@@ -2107,7 +2116,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   let composer: TailComposer | undefined
   let headerBuilder: (() => string) | undefined
   /** Committed rows, reprinted from the top after a resize. */
-  let history: string[] = []
+  let history: TranscriptLine[] = []
   /** Rows reserved at the bottom: pending + activity + composer. */
   let trayRows = 0
   /** Last row of the scrolling region (the tray starts right below it). */
@@ -2148,16 +2157,18 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   let viewOffset = 0
   /** Transcript rows visible above the tray at the last pinned render. */
   let bodyHeight = 0
+  let pinnedRows: string[] = []
+  let nativeTrayLines: string[] = []
 
   /** Banner + committed rows + open streamed line + spinner, wrapped. */
   const pinnedLines = (columns: number): string[] => {
     const out: string[] = []
     const header = headerBuilder?.() ?? ''
     if (header.length > 0) {
-      for (const line of header.split('\n')) out.push(...wrapPlain(line, columns))
+      for (const line of header.split('\n')) out.push(...wrapTranscriptText(line, columns))
     }
-    for (const line of history) out.push(...wrapPlain(line, columns))
-    if (pending.length > 0) out.push(...wrapPlain(pending, columns))
+    for (const line of history) out.push(...layoutTranscriptLine(line, columns, colorEnabled))
+    if (pending.length > 0) out.push(...wrapTranscriptText(pending, columns))
     if (activityText !== undefined) out.push(clip(activityText, columns))
     return out
   }
@@ -2193,29 +2204,31 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     const gap = viewOffset > 0 && body > 3 ? 1 : 0
     const windowRows = Math.max(0, body - gap)
     const start = Math.max(0, end - windowRows)
-    let out = '\x1b[?2026h'
-    if (rows !== lastRows || columns !== lastColumns) out += '\x1b[2J\x1b[H'
+    const next: string[] = []
     for (let index = 0; index < body; index += 1) {
       let text = index < windowRows ? (all[start + index] ?? '') : ''
       if (gap === 1 && index === body - 1) {
         text = clip(dim(`── ↓ ${String(viewOffset)} more lines · PgDn or Esc to return ──`), columns)
       }
-      out += `\x1b[${String(index + 1)};1H\x1b[2K${text}`
+      next.push(text)
     }
-    for (let index = 0; index < lines.length; index += 1) {
-      out += `\x1b[${String(trayTop + index)};1H\x1b[2K${lines[index]!}`
+    next.push(...lines)
+    const resized = rows !== lastRows || columns !== lastColumns
+    const out = changedTerminalRows(resized ? [] : pinnedRows, next, columns)
+    const cursorRow = trayTop + cursorLine
+    const cursorColumn = Math.min(columns, frameData.cursorCol + 1)
+    if (out.length > 0 || cursorRow !== trayCursorRow || cursorColumn !== trayCursorCol) {
+      stdout.write(`\x1b[?2026h\x1b[?7l${out}\x1b[${String(cursorRow)};${String(cursorColumn)}H\x1b[?7h\x1b[?2026l`)
     }
-    out += '\x1b[?2026l'
-    stdout.write(out)
-    trayCursorRow = trayTop + cursorLine
-    trayCursorCol = Math.min(columns, frameData.cursorCol + 1)
+    pinnedRows = next
+    trayCursorRow = cursorRow
+    trayCursorCol = cursorColumn
     drawn = true
     frame = frameData.key
     lastRows = rows
     lastColumns = columns
     screenRows = rows
     screenColumns = columns
-    restoreCursor()
   }
 
   const stopTimer = (): void => {
@@ -2224,43 +2237,14 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     timer = undefined
   }
 
-  /** Split one physical line into rows of at most `columns` terminal cells. */
-  const wrapPlain = (text: string, columns: number): string[] => {
-    const rows: string[] = []
-    const limit = Math.max(1, columns)
-    let row = ''
-    let cells = 0
-    let index = 0
-    while (index < text.length) {
-      // SGR sequences carry colour but occupy no cells; counting them would
-      // wrap the banner/progress rows mid-border.
-      if (text[index] === '\x1b') {
-        const sgr = /^\x1b\[[0-9;]*m/.exec(text.slice(index))
-        if (sgr !== null) {
-          row += sgr[0]
-          index += sgr[0].length
-          continue
-        }
-      }
-      const code = text.codePointAt(index) ?? 0
-      const char = String.fromCodePoint(code)
-      const width = charCells(char)
-      if (cells > 0 && cells + width > limit) {
-        rows.push(row)
-        row = ''
-        cells = 0
-      }
-      row += char
-      cells += width
-      index += char.length
-    }
-    if (row.length > 0 || rows.length === 0) rows.push(row)
-    return rows
-  }
+  const nativeGeometryChanged = (): boolean => terminalRows() !== lastRows || terminalColumns() !== lastColumns
 
-  /** Hard-wrapped rows one logical line occupies at `columns`. */
-  const lineRows = (text: string, columns: number): number =>
-    Math.max(1, Math.ceil(displayCells(text) / Math.max(1, columns)))
+  const scrollForResize = (count: number): string => {
+    // ConPTY can translate a line feed into a full-viewport scroll followed by
+    // a tray repaint. Scroll the configured region directly on Windows.
+    if (process.platform === 'win32') return `\x1b[${String(count)}S`
+    return `\x1b[${String(scrollBottom)};1H${'\n'.repeat(count)}`
+  }
 
   interface Frame {
     lines: string[]
@@ -2281,14 +2265,14 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
         lines,
         cursorLine,
         cursorCol: Math.max(0, Math.min(block.cursorCol, columns - 1)),
-        key: `${pending}\u0000${block.key}\u0000${String(columns)}\u0000${String(terminalRows())}`,
+        key: `${block.key}\u0000${String(columns)}\u0000${String(terminalRows())}`,
       }
     }
     return {
       lines,
       cursorLine,
       cursorCol: 0,
-      key: `${pending}\u0000${statusText}\u0000${String(columns)}\u0000${String(terminalRows())}`,
+      key: `${statusText}\u0000${String(columns)}\u0000${String(terminalRows())}`,
     }
   }
 
@@ -2321,14 +2305,14 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       renderPinned()
       return
     }
-    if (!regionSet) return
+    if (!regionSet || nativeGeometryChanged()) return
     clearPending()
     if (pending.length === 0) {
       restoreCursor()
       return
     }
     const columns = terminalColumns()
-    let rows = wrapPlain(pending, columns)
+    let rows = wrapTranscriptText(pending, columns)
     const available = Math.max(0, scrollBottom - outputRow + 1)
     if (available === 0) {
       restoreCursor()
@@ -2336,9 +2320,11 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     }
     if (rows.length > available) rows = rows.slice(rows.length - available)
     pendingStart = outputRow
+    let out = '\x1b[?7l'
     for (let index = 0; index < rows.length; index += 1) {
-      stdout.write(`\x1b[${String(outputRow + index)};1H\x1b[2K${rows[index]!}`)
+      out += `\x1b[${String(outputRow + index)};1H\x1b[2K${rows[index]!}`
     }
+    stdout.write(`${out}\x1b[0m\x1b[?7h`)
     pendingDrawn = rows.length
     restoreCursor()
   }
@@ -2354,20 +2340,20 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       renderPinned()
       return
     }
+    if (!regionSet || nativeGeometryChanged()) return
     const columns = terminalColumns()
     if (activityText === undefined) {
       clearActivity()
       restoreCursor()
       return
     }
-    if (!regionSet) return
-    if (outputRow > scrollBottom) {
-      stdout.write(`\x1b[${String(scrollBottom)};1H\n`)
-      outputRow = scrollBottom
-    }
     const row = outputRow + pendingDrawn
     if (activityRow !== undefined && activityRow !== row) clearActivity()
-    stdout.write(`\x1b[${String(row)};1H\x1b[2K${clip(activityText, columns)}`)
+    if (row > scrollBottom) {
+      restoreCursor()
+      return
+    }
+    stdout.write(`\x1b[?7l\x1b[${String(row)};1H\x1b[2K${clip(activityText, columns)}\x1b[?7h`)
     activityRow = row
     restoreCursor()
   }
@@ -2377,10 +2363,10 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
    * tray, so a newline at its bottom margin scrolls only the transcript; the
    * tray is outside the region and never moves. Top margin 1 keeps scrollback.
    */
-  const writeRows = (rows: readonly string[], remember: boolean): void => {
+  const writeRows = (rows: readonly TranscriptLine[], remember: boolean): void => {
     if (rows.length === 0) return
     if (!live) {
-      stdout.write(rows.join('\n'))
+      stdout.write(rows.map((line) => typeof line === 'string' ? line : line.user).join('\n'))
       return
     }
     if (pinned) {
@@ -2391,7 +2377,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
         if (viewOffset > 0) {
           const columns = terminalColumns()
           let added = 0
-          for (const line of rows) added += wrapPlain(line, columns).length
+          for (const line of rows) added += layoutTranscriptLine(line, columns, colorEnabled).length
           viewOffset += added
         }
       }
@@ -2399,19 +2385,22 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       return
     }
     if (!regionSet) paint()
+    else if (nativeGeometryChanged()) reflow()
     clearPending()
     clearActivity()
     const columns = terminalColumns()
+    let out = '\x1b[?2026h\x1b[?7l'
     for (const logical of rows) {
-      for (const row of wrapPlain(logical, columns)) {
+      for (const row of layoutTranscriptLine(logical, columns, colorEnabled)) {
         if (outputRow > scrollBottom) {
-          stdout.write(`\x1b[${String(scrollBottom)};1H\n`)
+          out += `\x1b[${String(scrollBottom)};1H\n`
           outputRow = scrollBottom
         }
-        stdout.write(`\x1b[${String(outputRow)};1H\x1b[2K${row}`)
+        out += `\x1b[${String(outputRow)};1H\x1b[2K${row}`
         outputRow += 1
       }
     }
+    stdout.write(`${out}\x1b[0m\x1b[?7h\x1b[?2026l`)
     if (remember) {
       history.push(...rows)
       if (history.length > 600) history = history.slice(-600)
@@ -2434,12 +2423,16 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     const rows = terminalRows()
     const columns = terminalColumns()
     // A resize is in flight; the debounced reflow clears and repaints once.
-    if (lastColumns !== 0 && columns !== lastColumns) {
-      debugLog(`paint skip (columns ${String(columns)} != ${String(lastColumns)}) rows=${String(rows)}`)
+    if (regionSet && nativeGeometryChanged()) {
+      debugLog(`paint skip during resize rows=${String(rows)} cols=${String(columns)}`)
       return
     }
     const frameData = buildFrame()
-    if (drawn && frameData.key === frame) return
+    if (drawn && frameData.key === frame) {
+      renderPending()
+      renderActivity()
+      return
+    }
 
     let lines = frameData.lines
     let cursorLine = frameData.cursorLine
@@ -2467,8 +2460,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       if (height > trayRows && regionSet) {
         const delta = Math.min(scrollBottom, Math.max(0, outputRow - trayTop + 1))
         if (delta > 0) {
-          stdout.write(`\x1b[${String(scrollBottom)};1H`)
-          for (let index = 0; index < delta; index += 1) stdout.write('\n')
+          stdout.write(scrollForResize(delta))
           outputRow = Math.max(1, outputRow - delta)
         }
       }
@@ -2486,13 +2478,11 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
         screenColumns = columns
       }
       outputRow = Math.max(1, Math.min(bottom, outputRow))
-    } else {
-      stdout.write(`\x1b[${String(trayTop)};1H\x1b[J`)
     }
 
-    for (let index = 0; index < lines.length; index += 1) {
-      stdout.write(`\x1b[${String(trayTop + index)};1H\x1b[2K${lines[index]!}`)
-    }
+    const out = changedTerminalRows(geometryChanged ? [] : nativeTrayLines, lines, columns, trayTop)
+    if (out.length > 0) stdout.write(`\x1b[?2026h\x1b[?7l${out}\x1b[?7h\x1b[?2026l`)
+    nativeTrayLines = lines
     trayCursorRow = trayTop + cursorLine
     trayCursorCol = Math.min(columns, frameData.cursorCol + 1)
     drawn = true
@@ -2562,6 +2552,17 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     paint()
   }
 
+  const printUser = (text: string): void => {
+    const rows = userTranscriptLines(text)
+    if (!live) {
+      print(rows.map((line) => line.user).join('\n'))
+      return
+    }
+    breakLine()
+    writeRows(rows, true)
+    paint()
+  }
+
   const idle = (): void => {
     stopTimer()
     if (pending.length > 0) {
@@ -2590,8 +2591,13 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     else renderActivity()
   }
 
-  const repaint = (): void => {
-    frame = ''
+  const repaint = (resetScreen = false): void => {
+    if (resetScreen) {
+      if (pinned) pinnedRows = []
+      else stdout.write('\x1b[2J\x1b[H')
+      nativeTrayLines = []
+      frame = ''
+    }
     paint()
   }
 
@@ -2692,8 +2698,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       } else {
         const delta = oldTrayTop - (rows - trayRows + 1)
         if (delta > 0) {
-          stdout.write(`\x1b[${String(scrollBottom)};1H`)
-          for (let index = 0; index < delta; index += 1) stdout.write('\n')
+          stdout.write(scrollForResize(delta))
           outputRow = Math.max(1, outputRow - delta)
         }
         stdout.write('\x1b[r')
@@ -2745,11 +2750,11 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     const trayHeight = block?.lines.length ?? 1
     const bottom = Math.max(1, rows - Math.min(trayHeight, Math.max(1, rows - 3)))
     const room = Math.max(0, bottom - outputRow + 1 - 3)
-    const kept: string[] = []
+    const kept: TranscriptLine[] = []
     let used = 0
     for (let index = history.length - 1; index >= 0; index -= 1) {
       const line = history[index]!
-      const lineHeight = lineRows(line, columns)
+      const lineHeight = layoutTranscriptLine(line, columns, colorEnabled).length
       if (used + lineHeight > room) break
       kept.unshift(line)
       used += lineHeight
@@ -2766,6 +2771,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       // Leaving the alternate screen restores the normal buffer (and whatever
       // was in it) byte for byte; nothing of ours was ever written there.
       leaveAppScreen()
+      pinnedRows = []
       stdout.write('\x1b[r\x1b[0m\x1b[?25h\r')
       drawn = false
       regionSet = false
@@ -2830,6 +2836,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     activity,
     stream,
     print,
+    printUser,
     breakLine,
     flush,
     idle,
@@ -3926,7 +3933,8 @@ const runTurn = async (
     viewMode?: ViewMode
     images?: readonly DraftImage[]
     confirmReboot?: (reason: string) => Promise<boolean>
-  } = {},
+    browser: BrowserSession
+  },
 ): Promise<TurnResult> => {
   const maxSteps = options.maxSteps ?? stepLimit(process.env['Z1_MAX_STEPS'])
   const contextWindow =
@@ -3954,7 +3962,7 @@ const runTurn = async (
     options.toolState ??
     new ToolStore(
       () => handle.services.tools.list(),
-      [subagentToolSchema, ...windowToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
+      [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
       () => listWorkspaceSkills(options.cwd ?? process.cwd()),
     )
   const snapshot = await tools.reload(() => handle.services.tools.list())
@@ -4088,7 +4096,10 @@ const runTurn = async (
     vision,
     signal: controller.signal,
   })
-  const reboot = withReboot(windowTools, handle.services.llm, options.confirmReboot)
+  const interactiveTools = options.browser.withTools(windowTools, {
+    signal: controller.signal, artifacts: handle.services.artifacts, vision,
+  })
+  const reboot = withReboot(interactiveTools, handle.services.llm, options.confirmReboot)
   const serviceTools = tools.guard(reboot.tools)
 
   // The project's own rules, read on every turn on purpose: the system prompt is
@@ -4582,10 +4593,11 @@ const oneShot = async (
   // Without a terminal an approval would block forever, so it is declined and
   // reported instead of silently hanging the run.
   const handle = await runtime.beginRun({ approval: quietApproval(progress), model, skills: emptySkillSurface() })
+  const browser = new BrowserSession(config.cwd)
   try {
     const toolState = new ToolStore(
       () => handle.services.tools.list(),
-      [subagentToolSchema, ...windowToolSchemas],
+      [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas],
       () => listWorkspaceSkills(config.cwd),
     )
     if (split !== undefined) {
@@ -4610,6 +4622,7 @@ const oneShot = async (
       toolState,
       images,
       cwd: config.cwd,
+      browser,
       sessionRoot: probableSessionRoot(config.cwd),
       agents,
     })
@@ -4629,9 +4642,13 @@ const oneShot = async (
     await settleOnceChildren(agents, oncePolicy(process.env), (line) => console.error(dim(line)))
     return outcome.status === 'completed' ? 0 : 1
   } finally {
-    await handle.dispose()
-    await runtime.close()
-    rl?.close()
+    try {
+      await browser.close()
+    } finally {
+      await handle.dispose()
+      await runtime.close()
+      rl?.close()
+    }
   }
 }
 
@@ -4757,6 +4774,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   // model read from a transcript must not silently replace them.
   let modelPinned = explicitModel !== undefined && explicitModel.trim().length > 0
   const config = loadRuntimeConfig({ cwd: process.cwd(), env: process.env, overrides: { live: true } })
+  const browser = new BrowserSession(config.cwd)
   const runtime = await createRuntime(config)
   // This session's delegated children, for `/agents`. In memory on purpose:
   // the registry is read-side, and `RunRecord.parentRunId` is fork lineage
@@ -4800,7 +4818,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   const canConfirmReboot = canReboot && Boolean(stdin.isTTY) && Boolean(stdout.isTTY)
   const tools = new ToolStore(
     probeTools,
-    [subagentToolSchema, ...windowToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
+    [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
     () => listWorkspaceSkills(config.cwd),
   )
   const started = await tools.reload()
@@ -4837,6 +4855,9 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   idleTail = tail
   /** Everything the user sees from here on goes through the tail. */
   const say = (line = ''): void => tail.print(line)
+  const resetBrowser = (): void => {
+    void browser.close().catch((error: unknown) => say(red(`browser · ${error instanceof Error ? error.message : String(error)}`)))
+  }
   // Same startup reaper as `--once`: rows from a dead process are `failed`,
   // rows this or another live process started after `processStart` are left
   // alone. It runs before the first turn and reports through the tail, never
@@ -5093,17 +5114,6 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     return { ok: false, message: `sessions · no session "${wanted}" · /sessions --all lists everything` }
   }
 
-  /** A stored user turn, drawn with the same full-width bar as a live one. */
-  const printStoredUser = (text: string): void => {
-    for (const [index, part] of text.split('\n').entries()) {
-      // The same band and `❯` a live prompt uses: a reopened session must look
-      // like the session that produced it.
-      const line = `${index === 0 ? '❯ ' : '  '}${part}`
-      const bar = colorEnabled ? padTo(line, Math.max(1, terminalColumns() - 1)) : line
-      say(paint('48;5;237', bar))
-    }
-  }
-
   /**
    * A stored assistant turn: markdown for the text, then the calls under the
    * current density. The stored message carries no result, so a medium group
@@ -5164,7 +5174,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     }
     for (const message of session.messages) {
       if (message.role === 'user') {
-        printStoredUser(message.content)
+        tail.printUser(message.content)
       } else if (message.role === 'assistant') {
         printStoredAssistant(message, mode)
         say('')
@@ -5220,6 +5230,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     }
     // Opening another chat replaces the visible one: the tail wipes the screen
     // (and the scrollback) and reprints the banner before the new transcript.
+    resetBrowser()
     tail.clear()
     if (loaded.meta.color === undefined) {
       // Older transcripts predate the icon; persist a stable colour once so the
@@ -5473,9 +5484,10 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   }
 
   let composer: Composer | undefined
+  let diagnosticBuffer = ''
   if (useComposer) {
     composer = new Composer({
-      onChange: () => tail.repaint(),
+      onChange: (resetScreen) => tail.repaint(resetScreen),
       onLine: deliverLine,
       onAbort: () => activeAbort?.abort(),
       onExit: () => {
@@ -5505,6 +5517,18 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     })
     activeComposer = composer
     tail.setComposer(composer)
+    if (process.stderr.isTTY) {
+      // stderr shares the composer's cursor on a terminal. Let the transcript
+      // place SDK and hook diagnostics above the composer like every other row.
+      terminalDiagnostic = (text) => {
+        diagnosticBuffer += text
+        const end = diagnosticBuffer.lastIndexOf('\n')
+        if (end === -1) return
+        const complete = diagnosticBuffer.slice(0, end).replace(/\r\n/g, '\n')
+        diagnosticBuffer = diagnosticBuffer.slice(end + 1)
+        tail.print(complete)
+      }
+    }
   } else if (rl !== undefined) {
     rl.completer = (line: string) => {
       if (!line.startsWith('/')) return [[], line]
@@ -6420,6 +6444,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       // A fresh conversation is a fresh session: this one stays on disk and
       // stays listed, and the next prompt creates its replacement. That new
       // session is unnamed, so the first prompt is not stored as its name.
+      resetBrowser()
       history = []
       currentSession = undefined
       lastContext = undefined
@@ -6444,6 +6469,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     },
     '/clear': () => {
       const resetLive = (): void => {
+        resetBrowser()
         history = []
         lastContext = undefined
         lastTokens = 0
@@ -6725,22 +6751,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         // typed prompt gets the grey bar. The report itself follows from the
         // turn's seed, marked as subagent output.
         say(green(AUTO_DELIVERY_ROW))
-      } else {
-        // The submitted prompt becomes ordinary scrollback; the composer below
-        // stays exactly once.
-        const parts = line.split('\n')
-        if (composer !== undefined || rl?.terminal !== true) {
-          parts.forEach((part, index) => {
-            // The user's own words get a full-width tinted band: it is the one
-            // row that is *not* the agent talking, and the band is what makes a
-            // long transcript scannable when every other row is prose. `❯`
-            // stays in front of it, so the marker survives a pipe and a theme
-            // that renders the background faintly.
-            const line = `${index === 0 ? '❯ ' : '  '}${part}`
-            const bar = colorEnabled ? padTo(line, Math.max(1, terminalColumns() - 1)) : line
-            say(paint('48;5;237', bar))
-          })
-        }
+      } else if (composer !== undefined || rl?.terminal !== true) {
+        tail.printUser(line)
       }
 
       // A command on the first line of a multi-line submission runs first, and
@@ -6829,6 +6841,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           contextWindow,
           toolState: tools,
           cwd: config.cwd,
+          browser,
           // The store may have failed to open: the section then names `.z1/`
           // only, instead of a transcript directory this process never saw.
           sessionRoot: sessions?.root,
@@ -6904,12 +6917,18 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       }
     }
   } finally {
+    terminalDiagnostic = undefined
     composer?.close()
     activeComposer = undefined
     tail.erase()
     rl?.close()
     restoreTerminal()
-    await runtime.close()
+    if (diagnosticBuffer.length > 0) stderrWrite(diagnosticBuffer)
+    try {
+      await browser.close()
+    } finally {
+      await runtime.close()
+    }
   }
   if (restart) await notifyLauncher(currentSession?.meta.id, modelPinned ? modelLabel(model) : undefined)
 }

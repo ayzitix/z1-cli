@@ -13,6 +13,7 @@
       "@z1/agent": ["../z1-sdk/z1/packages/agent/lib/index.d.ts"],
       "@z1/bootstrap": ["../z1-sdk/z1/packages/bootstrap/lib/index.d.ts"],
       "@z1/graph": ["../z1-sdk/z1/packages/graph/lib/index.d.ts"],
+      "@z1/mcp": ["../z1-sdk/z1/packages/mcp/lib/index.d.ts"],
       "@z1/node": ["../z1-sdk/z1/packages/node/lib/index.d.ts"],
       "@z1/node-host": ["../z1-sdk/z1/packages/node-host/lib/index.d.ts"],
       "@z1/runtime": ["../z1-sdk/z1/packages/runtime/lib/index.d.ts"],

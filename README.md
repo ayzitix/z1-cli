@@ -99,6 +99,38 @@ A pipe works too:
 printf 'summarise this repo\n/exit\n' | z1
 ```
 
+## Browser previews and background servers
+
+`browser.use` runs the official Microsoft Playwright MCP. Run `npm ci` in the
+`z1-cli` checkout to install the pinned dependency. It launches Chrome by
+default. Set `Z1_BROWSER_CHANNEL=msedge` for Edge or set it to `chromium` after
+installing Playwright Chromium with `npx playwright install chromium`.
+
+The browser starts on the first `open` action. It uses a fresh isolated
+context without loading your everyday browser profile, cookies or tabs.
+It stays open between turns in the same conversation. Closing the browser,
+switching, clearing or starting a conversation, or exiting the CLI discards
+the browser session.
+
+| Action | Arguments and behavior |
+| --- | --- |
+| `open` | `url` (HTTP or HTTPS). Set `headless: true` for internal checks or `devtools: true` for visible Chromium DevTools. Changing either mode starts a fresh browser. |
+| `snapshot` | Read the page and its interactive element references. |
+| `resize` | `width` and `height` in CSS pixels for the viewport. In headed mode on Windows, also resize the outer browser window in screen pixels. |
+| `console`, `network` | Read browser console messages or network requests. `console` accepts `level`. |
+| `evaluate` | Run `expression` as JavaScript in the page context. |
+| `click`, `type`, `press` | Use `target` (and `text` for `type`) or a keyboard `key` for `press`. |
+| `tabs` | Set `tabAction` to `list`, `new`, `select`, or `close`. Use `index` to select a tab or `url` to open one. |
+| `screenshot` | Save a PNG to `.z1/screenshots/` and attach it for a vision model. |
+| `close` | Close the browser and discard its session state. |
+
+For a dev server or watcher, start the executable with
+`background.start` and check its output with `background.output`. Bind local
+previews to loopback. The Windows broker rejects common unmanaged launchers
+such as `cmd /c start` and PowerShell `Start-Process`.
+
+[Playwright MCP](https://github.com/microsoft/playwright-mcp)
+
 ## Images on Windows
 
 Copy an image or one image file, press **Ctrl+V** in the Z1 composer, then
@@ -215,7 +247,7 @@ repo.
 | --- | --- |
 | `Z1_MODEL` | `provider/model`, e.g. `river/deepseek-ai/DeepSeek-V4.1-Flash`. Defaults by available key, then `mock/mock-1`. |
 | `Z1_DB` | SQLite database path. Default `~/.local/share/z1/runs.db`. |
-| `Z1_MODULES_DIR` | Installed modules directory. Default `~/.local/share/z1/modules`. |
+| `Z1_MODULES_DIR` | Installed modules directory. Default `~/.z1/modules`. |
 | `Z1_CONTEXT_WINDOW` | Context window in tokens (default `128000`). |
 | `Z1_MAX_STEPS` | Max graph steps per turn; `0`/`off` means the SDK ceiling (10000). |
 | `Z1_TOOLS_FILE` | Tool enablement overlay. Default `$XDG_CONFIG_HOME/z1/tools.json` (usually `~/.config/z1/tools.json`). |

@@ -54,6 +54,9 @@ const VERBS: Readonly<Record<string, string>> = {
   'web.search': 'Search',
   'web.fetch': 'Fetch',
   'web.status': 'Web status',
+  'browser.use': 'Browser',
+  'social.search': 'Social media search',
+  'research.sources': 'Social media search',
   'stack.search': 'Stack search',
   'github.issues': 'GitHub issues',
   'todo.read': 'Todo',
@@ -178,6 +181,12 @@ const COMMAND_KEYS = ['command', 'cmd'] as const
  * `plan.read {}` read as the verb alone.
  */
 const FIELDS: Readonly<Record<string, (record: Record<string, unknown>) => string | undefined>> = {
+  'social.search': (record) => joinArgs(['source', 'input'].map((key) => asText(record[key]) ?? '')),
+  'browser.use': (record) => {
+    const action = asText(record['action'])
+    const url = asText(record['url'])
+    return action === undefined || url === undefined ? action : `${action} ${url}`
+  },
   'task.update': (record) => {
     const id = asText(record['id'])
     if (id === undefined) return undefined

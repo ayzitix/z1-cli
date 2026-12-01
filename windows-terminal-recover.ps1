@@ -23,7 +23,7 @@ public static class Z1ConsoleRecovery {
         if (haveMode) SetConsoleMode(output, outputMode | 0x0005u);
         try {
             Console.Write("\u001b[?1000l\u001b[?1006l" + (alternate ? "\u001b[?1049l" : "") +
-                "\u001b[?2004l\u001b[0m\u001b[?25h\u001b[r\r");
+                "\u001b[?2004l\u001b[0m\u001b[?7h\u001b[?25h\u001b[r\r");
         } finally {
             if (haveMode) SetConsoleMode(output, outputMode);
         }
