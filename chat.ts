@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -20,13 +20,18 @@ import {
   SessionTooNewError,
   SUBAGENT_TOOL_NAME,
   buildAgentGraph,
+  checkImageParts,
   createRuntime,
   createSessionStore,
+  emptySkillSurface,
   findRepoRoot,
   graphDigest,
+  isVisionModel,
+  MAX_IMAGES_PER_TURN,
   loadRuntimeConfig,
   runGraph,
   subagentToolSchema,
+  visionRefusal,
 } from './sdk.ts'
 import type {
   ApprovalService,
@@ -43,6 +48,16 @@ import type {
 } from './sdk.ts'
 
 import { ownStateText } from './workspace-state.ts'
+import {
+  planFooter,
+  planHeaderLines,
+  planNoticeLines,
+  planSummary,
+  planTaskLines,
+  readPlanFile,
+} from './plan-state.ts'
+import type { PlanFile } from './plan-state.ts'
+import { createTurnLogger, turnLogPath } from './run-log.ts'
 import {
   discoverProjectContextFiles,
   projectContextBudget,
@@ -67,7 +82,11 @@ import { createOutputSanitizer, finalizeAssistantReply, sanitizeOutput } from '.
 import { toolInventoryText } from './tool-inventory.ts'
 import { type ToolState } from './tool-policy.ts'
 import { ToolState as ToolStore } from './tool-state.ts'
+import { activeSkillText, listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
+import { checkDraftImages, readAttachment, readClipboard, storeDraftImage, windowToolSchemas, withWindowScreenshot } from './images.ts'
+import type { DraftImage } from './images.ts'
 import { composeSubagentService } from './subagent-host.ts'
+import { notifyLauncher, rebootSchema, withReboot } from './reboot.ts'
 import {
   AUTO_DELIVERY_LINE as AUTOMATED_DELIVERY_LINE,
   AUTO_DELIVERY_PROMPT,
@@ -292,9 +311,22 @@ let terminalRestored = false
  * mouse tracking would survive the CLI. Entry and exit are both idempotent.
  */
 let altScreenActive = false
+let terminalGuard: string | undefined
+
+function armTerminalGuard(mode: 'inline' | 'alternate' = 'inline'): void {
+  const marker = process.env['Z1_TERMINAL_GUARD']
+  if (marker === undefined || (terminalGuard !== undefined && mode === 'inline')) return
+  try {
+    writeFileSync(marker, mode, { flag: terminalGuard === undefined ? 'wx' : 'r+' })
+    terminalGuard = marker
+  } catch {
+    // The UI also restores the terminal itself on normal exits.
+  }
+}
 
 const enterAppScreen = (): void => {
   if (altScreenActive) return
+  armTerminalGuard('alternate')
   stdout.write('\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h')
   altScreenActive = true
 }
@@ -302,7 +334,7 @@ const enterAppScreen = (): void => {
 const leaveAppScreen = (): void => {
   if (!altScreenActive) return
   altScreenActive = false
-  stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?1049l')
+  writeSync(stdout.fd, '\x1b[?1000l\x1b[?1006l\x1b[?1049l')
 }
 
 /**
@@ -319,7 +351,11 @@ const restoreTerminal = (): void => {
     // the tail exists (or after it stopped being live) and is a no-op otherwise.
     leaveAppScreen()
     if (stdin.isTTY) stdin.setRawMode(false)
-    stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[r\r')
+    writeSync(stdout.fd, '\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?2004l\x1b[r\r')
+    if (terminalGuard !== undefined) {
+      unlinkSync(terminalGuard)
+      terminalGuard = undefined
+    }
   } catch {
     // The terminal is already gone; there is nothing left to restore.
   }
@@ -365,6 +401,7 @@ interface ToolMenuItem {
    * refuse only after the keypress. See `SYSTEM_TOOL_NAMES` in `tool-state.ts`.
    */
   system: boolean
+  skill: boolean
 }
 
 type ToolMenuAction = 'toggle' | 'delete'
@@ -443,6 +480,9 @@ interface AgentMenu {
  */
 class Composer {
   private value = ''
+  private images: DraftImage[] = []
+  private clipboardPending = false
+  private draftRevision = 0
   private cursor = 0
   private busy = false
   private asking: { label: string; resolve: (answer: string) => void } | undefined
@@ -479,7 +519,7 @@ class Composer {
   private escTimer: NodeJS.Timeout | undefined
   private closed = false
   private readonly onChange: () => void
-  private readonly onLine: (line: string) => void
+  private readonly onLine: (line: string, images?: readonly DraftImage[]) => void
   private readonly onAbort: () => void
   private readonly onExit: () => void
   private readonly complete: (value: string, cursor: number) => { value: string; cursor: number; message?: string } | undefined
@@ -494,7 +534,7 @@ class Composer {
 
   constructor(options: {
     onChange: () => void
-    onLine: (line: string) => void
+    onLine: (line: string, images?: readonly DraftImage[]) => void
     onAbort: () => void
     onExit: () => void
     complete: (value: string, cursor: number) => { value: string; cursor: number; message?: string } | undefined
@@ -510,6 +550,7 @@ class Composer {
     this.commands = options.commands
     this.scroll = options.scroll
     this.intercept = options.intercept
+    armTerminalGuard()
     stdin.setRawMode(true)
     stdin.resume()
     stdin.setEncoding('utf8')
@@ -784,8 +825,10 @@ class Composer {
     if (buffer.startsWith('\x1b[200~')) {
       const end = buffer.indexOf('\x1b[201~', 6)
       if (end < 0) return false
-      this.insert(buffer.slice(6, end))
+      const pasted = buffer.slice(6, end)
       this.buffer = buffer.slice(end + 6)
+      if (pasted === '' && process.platform === 'win32') void this.pasteClipboard()
+      else this.insert(pasted)
       return true
     }
     if (buffer[0] === '\x1b') {
@@ -880,6 +923,7 @@ class Composer {
       return
     }
     if (final === 'u' && body === '13;2') return this.insert('\n')
+    if (final === 'u' && body === '118;5') return this.keyChar('\x16')
     if (final === 'A') return this.key('up')
     if (final === 'B') return this.key('down')
     if (final === 'C') return this.key('right')
@@ -972,6 +1016,7 @@ class Composer {
       return this.historyPrev()
     }
     if (code === 21) return this.killToStart()
+    if (code === 22 && this.asking === undefined) return void this.pasteClipboard()
     if (code === 23) return this.deleteWordBack()
     if (code < 32) return
     this.insert(char)
@@ -1085,7 +1130,7 @@ class Composer {
     }
     // A scrolled-up transcript consumes the first Escape: it means "back to the
     // live edge", not "clear the draft". Only when nothing is scrolled.
-    if (this.value.length === 0 && this.scroll?.('bottom') === true) return
+    if (this.value.length === 0 && this.images.length === 0 && this.scroll?.('bottom') === true) return
     if (this.menu().open) {
       this.menuDismissed = this.value
       this.note('esc again to clear')
@@ -1094,7 +1139,7 @@ class Composer {
       if (this.activeConfirm() !== 'exit') this.requestConfirm('clear')
       return
     }
-    if (this.value.length === 0) return
+    if (this.value.length === 0 && this.images.length === 0) return
     if (this.activeConfirm() === 'clear') {
       this.clearDraft()
       this.changed()
@@ -1124,7 +1169,7 @@ class Composer {
       this.onAbort()
       return
     }
-    if (this.value.length > 0) {
+    if (this.value.length > 0 || this.images.length > 0) {
       this.clearDraft()
       this.changed()
       return
@@ -1150,11 +1195,13 @@ class Composer {
       return
     }
     if (this.busy) return
-    if (this.value.length > 0) return this.delete()
+    if (this.value.length > 0 || this.images.length > 0) return this.delete()
     this.onExit()
   }
 
   private clearDraft(): void {
+    this.images = []
+    this.draftRevision += 1
     this.value = ''
     this.cursor = 0
     this.historyIndex = -1
@@ -1397,18 +1444,59 @@ class Composer {
    */
   private submitText(): void {
     const text = this.value
-    if (text.trim().length === 0) return
+    if (this.clipboardPending) return this.note('Reading the clipboard…')
+    if (text.trim().length === 0 && this.images.length === 0) return
     if (this.intercept !== undefined && this.intercept(text)) {
       // The overlay replaces the draft exactly as a submitted command does.
+      const images = this.images
       this.clearDraft()
+      this.images = images
       this.changed()
       return
     }
-    this.history.push(text)
+    if (text.trim().length > 0) this.history.push(text)
     if (this.history.length > 200) this.history.shift()
     this.historyIndex = -1
+    const images = this.images
+    const commandOnly = text.trimStart().startsWith('/') && !text.trim().includes('\n')
     this.clearDraft()
-    this.onLine(text)
+    if (commandOnly) this.images = images
+    this.onLine(text, commandOnly ? undefined : images)
+    this.changed()
+  }
+
+  async pasteClipboard(): Promise<void> {
+    if (this.clipboardPending || this.asking !== undefined || this.closed) return
+    const revision = this.draftRevision
+    this.clipboardPending = true
+    this.note('Reading the clipboard…')
+    try {
+      const value = await readClipboard()
+      if (this.closed || revision !== this.draftRevision || this.asking !== undefined) return
+      if ('image' in value) {
+        const images = [...this.images, value.image]
+        const issue = checkDraftImages(images)
+        if (issue !== undefined) return this.note(issue)
+        this.images = images
+        this.note(`Attached ${value.image.name} · press Enter to send`)
+      } else if (value.text !== '') {
+        this.notice = undefined
+        this.insert(value.text)
+      } else {
+        this.note('The clipboard has no image or text.')
+      }
+    } catch (error) {
+      if (!this.closed && revision === this.draftRevision) {
+        this.note(error instanceof Error ? error.message : String(error))
+      }
+    } finally { this.clipboardPending = false }
+  }
+
+  restoreSubmission(text: string, images: readonly DraftImage[]): void {
+    if (this.value !== '' || this.images.length > 0) return
+    this.value = text
+    this.cursor = text.length
+    this.images = [...images]
     this.changed()
   }
 
@@ -1602,7 +1690,7 @@ class Composer {
       const missing = item.installed ? '' : dim(' (not installed)')
       // The same marker the numbered `/tools` list prints: the row a person
       // would try to delete says it cannot be, before they try.
-      const owned = item.system ? dim(' · system') : ''
+      const owned = item.skill ? dim(` · ${SKILL_MARKER}`) : item.system ? dim(' · system') : ''
       const description = (item.description.split('\n')[0] ?? '').trim()
       const room = Math.max(
         0,
@@ -1851,6 +1939,9 @@ class Composer {
     if (confirm !== undefined) return confirm === 'exit' ? 'press ctrl+c again to exit' : 'esc again to clear'
     if (this.notice !== undefined && Date.now() < this.notice.until) return this.notice.text
     if (menuOpen) return '↑↓ select · ⏎ run · esc close'
+    if (this.images.length > 0) {
+      return `${this.images.length} image${this.images.length === 1 ? '' : 's'} attached · ⏎ send`
+    }
     // 2b: live background work, in the slot `? for shortcuts` used to take.
     const running = runningLabel(runningChildren)
     if (running !== undefined) return running
@@ -3377,8 +3468,13 @@ const childIdleRow = (): string | undefined => {
 
 let closed = false
 /** Lines typed while a turn is running: Claude Code queues them, so does z1. */
-const pendingLines: string[] = []
-let lineWaiter: ((line: string) => void) | undefined
+interface Submission {
+  text: string
+  images: readonly DraftImage[]
+}
+const emptySubmission: Submission = { text: '', images: [] }
+const pendingLines: Submission[] = []
+let lineWaiter: ((line: Submission) => void) | undefined
 let activeComposer: Composer | undefined
 
 /**
@@ -3398,7 +3494,8 @@ let turnActive = false
  */
 let autoDeliveryEnabled = false
 
-const deliverLine = (line: string): void => {
+const deliverLine = (text: string, images: readonly DraftImage[] = []): void => {
+  const line = { text, images }
   const waiter = lineWaiter
   if (waiter !== undefined) {
     lineWaiter = undefined
@@ -3462,7 +3559,7 @@ rl?.on('close', () => {
   if (lineWaiter !== undefined) {
     const waiter = lineWaiter
     lineWaiter = undefined
-    waiter('')
+    waiter(emptySubmission)
   }
 })
 // A process-level handler, not readline's: readline only emits SIGINT for a
@@ -3480,7 +3577,7 @@ process.on('SIGINT', () => {
   if (lineWaiter !== undefined) {
     const waiter = lineWaiter
     lineWaiter = undefined
-    waiter('')
+    waiter(emptySubmission)
   }
 })
 
@@ -3508,10 +3605,10 @@ process.on('unhandledRejection', (reason) => {
   process.exit(1)
 })
 
-const nextLine = (prompt: string): Promise<string> => {
+const nextLine = (prompt: string): Promise<Submission> => {
   const queued = pendingLines.shift()
   if (queued !== undefined) return Promise.resolve(queued)
-  if (closed) return Promise.resolve('')
+  if (closed) return Promise.resolve(emptySubmission)
   if (activeComposer !== undefined) {
     // The composer already draws the prompt box and the footer hint.
     return new Promise(resolve => { lineWaiter = resolve })
@@ -3627,6 +3724,16 @@ const COMMANDS: readonly CommandSpec[] = [
     help: ['reset · refresh · --all (all also shows stale entries)'],
   },
   { name: '/context', description: 'show context usage' },
+  // Same shape as `/tools` and `/sessions`: no `args`, so Enter on a bare
+  // `/plan` runs the handler instead of completing. Nothing in it writes — the
+  // plan belongs to the agent, and a console edit would be a second writer.
+  {
+    name: '/plan',
+    description: 'the task plan for this workspace',
+    usage: '/plan [<n|id>]',
+    rest: true,
+    help: ['bare prints the plan, current task first', '<n> or <id> prints one task and its edges'],
+  },
   // Same shape as `/sessions`: no `args`, so Enter on a bare `/agents` lists
   // instead of completing. `handleAgents` parses `<n|runId>` and the verbs.
   {
@@ -3690,7 +3797,9 @@ const COMMANDS: readonly CommandSpec[] = [
     ],
   },
   { name: '/exit', description: 'quit z1' },
+  { name: '/paste', description: 'attach an image from the Windows clipboard' },
   { name: '/quit', description: 'quit z1 (same as /exit)' },
+  { name: '/reboot', description: 'restart Z1 and reopen the current session' },
 ]
 
 /** The spec behind a name; dispatch and usage text both start here. */
@@ -3815,6 +3924,8 @@ const runTurn = async (
     agents?: AgentRegistry
     /** `/view` mode; decides how much of a delivered child reaches the screen. */
     viewMode?: ViewMode
+    images?: readonly DraftImage[]
+    confirmReboot?: (reason: string) => Promise<boolean>
   } = {},
 ): Promise<TurnResult> => {
   const maxSteps = options.maxSteps ?? stepLimit(process.env['Z1_MAX_STEPS'])
@@ -3827,13 +3938,25 @@ const runTurn = async (
   // `/view` decides how much of a delivered child is printed. The *seed* never
   // changes with it: the model always gets the full block.
   const dashMode: ViewMode = options.viewMode ?? 'medium'
+  const images = options.images ?? []
+  const vision = isVisionModel(model.provider, model.model, process.env)
+  if (images.length > 0 && !vision) throw new Error(visionRefusal(model.provider, model.model, images.length))
+  const imageIssue = checkDraftImages(images)
+  if (imageIssue !== undefined) throw new Error(imageIssue)
+  const imageParts = await Promise.all(images.map((image) => storeDraftImage(image, handle.services.artifacts)))
+  const partsIssue = checkImageParts(imageParts)
+  if (partsIssue !== undefined) throw new Error(partsIssue)
 
   // One inventory read for the whole turn. The prompt, the wire `tools` array
   // and the guarded service all come from this snapshot, so they cannot
   // disagree — not even when another session edits the overlay mid-turn.
   const tools =
     options.toolState ??
-    new ToolStore(() => handle.services.tools.list(), [subagentToolSchema])
+    new ToolStore(
+      () => handle.services.tools.list(),
+      [subagentToolSchema, ...windowToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
+      () => listWorkspaceSkills(options.cwd ?? process.cwd()),
+    )
   const snapshot = await tools.reload(() => handle.services.tools.list())
   const enabledSchemas = snapshot.enabledSchemas
   if (!snapshot.inventoryKnown) {
@@ -3957,7 +4080,16 @@ const runTurn = async (
             }),
       })
     : handle.services.tools
-  const serviceTools = tools.guard(composedTools)
+  const windowTools = withWindowScreenshot({
+    inner: composedTools,
+    workspace: options.cwd ?? process.cwd(),
+    artifacts: handle.services.artifacts,
+    enabled: snapshot.enabled.some((record) => record.schema !== undefined && windowToolSchemas.includes(record.schema)),
+    vision,
+    signal: controller.signal,
+  })
+  const reboot = withReboot(windowTools, handle.services.llm, options.confirmReboot)
+  const serviceTools = tools.guard(reboot.tools)
 
   // The project's own rules, read on every turn on purpose: the system prompt is
   // rebuilt from this turn's snapshot, so an `AGENTS.md` edited mid-session
@@ -3967,6 +4099,9 @@ const runTurn = async (
     options.cwd === undefined
       ? ''
       : projectContextText(discoverProjectContextFiles(options.cwd), projectContextRoot(options.cwd))
+  const skillsText = activeSkillText(snapshot, (name, reason) => {
+    progress.print(dim(`skills · skipped ${name}: ${reason}`))
+  })
 
   let built: unknown = buildAgentGraph({
     model,
@@ -3989,6 +4124,7 @@ const runTurn = async (
           }),
       // The project's own rules, in the same slot.
       projectText,
+      skillsText,
     ]
       .filter(Boolean)
       .join('\n\n'),
@@ -3999,11 +4135,14 @@ const runTurn = async (
     // ceiling by exactly this section's estimate keeps the default behaviour
     // untouched for a project without `AGENTS.md` and stops a big one from
     // costing the model its tools.
-    ...(projectText === '' ? {} : { budgetTokens: projectContextBudget(projectText) }),
+    ...(projectText === '' && skillsText === ''
+      ? {}
+      : { budgetTokens: projectContextBudget([projectText, skillsText].join('\n\n')) }),
     // The SDK owns history placement: it drops the transcript's own `system`
     // entries and fills the loop seed, so the system prompt above is rebuilt
     // from this turn's snapshot and the full previous transcript is safe here.
     history: historyWithDelivery,
+    ...(imageParts.length === 0 ? {} : { parts: imageParts }),
     // An empty explicit list is "no override" in the SDK, which would ask the
     // guard per iteration; the guard's empty answer is the same, so omit it.
     ...(enabledSchemas.length > 0 ? { tools: enabledSchemas } : {}),
@@ -4052,6 +4191,16 @@ const runTurn = async (
   // candidate buffers.
   const sanitizer = createOutputSanitizer()
   let visible = ''
+  // The one writer this turn logs through: one file per function, one file
+  // per graph node (`loop/1/chat`, `loop/1/toolMap/0/mapCall`, ...), named
+  // from the event path itself. `Z1_TURN_LOGS=off` and an unresolvable
+  // directory both yield a writer that writes nothing, and a log write never
+  // throws, so the turn cannot fail over it.
+  const turnLog = createTurnLogger({
+    cwd: options.cwd ?? process.cwd(),
+    runId,
+    path: turnLogPath({ cwd: options.cwd ?? process.cwd(), runId, env: process.env }),
+  })
   activeAbort = controller
   let result: RunResult
   try {
@@ -4062,12 +4211,17 @@ const runTurn = async (
       registry: handle.registry,
       services: {
         ...handle.services,
+        llm: reboot.llm,
         // The same snapshot the prompt was built from: `list()` does no RPC and
         // `call()` re-reads the overlay, so a cross-session revocation still
         // applies mid-turn while the advertised set stays frozen. The subagent
         // composite sits inside this guard and adds its own call-only check.
         tools: serviceTools,
         onEvent: (event) => {
+          // Logged first: the branches below may return before the event
+          // reaches the UI, and a skipped event is the one an investigation
+          // needs most.
+          turnLog(event)
           if (event.type === 'node.stream' && event.port === 'text' && event.path.endsWith('/chat')) {
             streamed = true
             const chunk = typeof event.chunk === 'string' ? event.chunk : ''
@@ -4120,7 +4274,7 @@ const runTurn = async (
   // the footer already shows (`◷ 1 subagent running · /agents`). The turn
   // therefore prints nothing and leaves the footer to speak - which it does,
   // for as long as the child runs and again when the report arrives.
-  const toolsEnabled = snapshot.enabled.length > 0
+  const toolsEnabled = snapshot.enabledSchemas.length > 0
   const handOff = result.status === 'completed' && visible.trim().length === 0 && launchedThisTurn.length > 0
   const reply = handOff
     ? { text: '', notice: undefined as string | undefined }
@@ -4193,7 +4347,7 @@ const runTurn = async (
     next =
       result.status === 'completed' && output.length > 0
         ? [
-            { role: 'user', content: prompt },
+            { role: 'user', content: prompt, ...(imageParts.length === 0 ? {} : { parts: imageParts }) },
             { role: 'assistant', content: output },
           ]
         : [...history]
@@ -4224,6 +4378,7 @@ const runTurn = async (
 }
 
 interface Options {
+  imagePaths: string[]
   once?: string
   model?: string
   view?: ViewMode
@@ -4243,6 +4398,7 @@ const printUsage = (print: (line?: string) => void): void => {
   print('  --model <provider/model>  model for this session (also /model)')
   print('  --view <mode>             compact, medium or full (also /view)')
   print('  --once <prompt>           answer one prompt, print it, exit')
+  print('  --image <path>            attach an image to --once (repeatable)')
   print('  --help                    show this and exit')
   print('')
   print('  tools from z2q')
@@ -4267,7 +4423,7 @@ const printUsage = (print: (line?: string) => void): void => {
 }
 
 const parseArgs = (): Options => {
-  const options: Options = {}
+  const options: Options = { imagePaths: [] }
   // argv[0] is the interpreter and argv[1] the script, under `tsx script.ts`.
   const rest = argv.slice(2)
   for (let index = 0; index < rest.length; index += 1) {
@@ -4285,6 +4441,16 @@ const parseArgs = (): Options => {
         process.exit(2)
       }
       options.once = value
+      index += 1
+      continue
+    }
+    if (arg === '--image') {
+      const path = rest[index + 1]
+      if (path === undefined || options.imagePaths.length >= MAX_IMAGES_PER_TURN) {
+        console.error(`chat: --image needs a path (maximum ${MAX_IMAGES_PER_TURN} images)`)
+        process.exit(2)
+      }
+      options.imagePaths.push(path)
       index += 1
       continue
     }
@@ -4312,6 +4478,10 @@ const parseArgs = (): Options => {
     console.error(`chat: unknown argument ${arg}`)
     process.exit(2)
   }
+  if (options.once === undefined && options.imagePaths.length > 0) {
+    console.error('chat: --image needs --once; use /paste for a clipboard image in the composer')
+    process.exit(2)
+  }
   return options
 }
 
@@ -4333,7 +4503,12 @@ const startupView = (flag: ViewMode | undefined): ReturnType<typeof resolveViewM
  * One shot: no banner, no prompt loop. Same progress, final answer, exit 0 on a
  * completed run and 1 otherwise.
  */
-const oneShot = async (prompt: string, explicitModel: string | undefined, explicitView: ViewMode | undefined): Promise<number> => {
+const oneShot = async (
+  prompt: string,
+  explicitModel: string | undefined,
+  explicitView: ViewMode | undefined,
+  imagePaths: readonly string[],
+): Promise<number> => {
   // Slash commands belong to the interactive loop; sending one to the model
   // would look like a prompt and silently do nothing. A multi-line submission is
   // the exception: `/tools ↵ what is the weather` carries a command and a real
@@ -4380,6 +4555,10 @@ const oneShot = async (prompt: string, explicitModel: string | undefined, explic
   }
   const view = startupView(explicitView)
   const model = startModel(explicitModel)
+  if (imagePaths.length > 0 && !isVisionModel(model.provider, model.model, process.env)) {
+    throw new Error(visionRefusal(model.provider, model.model, imagePaths.length))
+  }
+  const images = await Promise.all(imagePaths.map(readAttachment))
   const config = loadRuntimeConfig({ cwd: process.cwd(), env: process.env, overrides: { live: true } })
   const runtime = await createRuntime(config)
   // This session's delegated children, for `/agents`. In memory on purpose:
@@ -4402,9 +4581,13 @@ const oneShot = async (prompt: string, explicitModel: string | undefined, explic
   void ensureWebSearch({ onLine: line => console.error(dim(line)) })
   // Without a terminal an approval would block forever, so it is declined and
   // reported instead of silently hanging the run.
-  const handle = await runtime.beginRun({ approval: quietApproval(progress), model })
+  const handle = await runtime.beginRun({ approval: quietApproval(progress), model, skills: emptySkillSurface() })
   try {
-    const toolState = new ToolStore(() => handle.services.tools.list(), [subagentToolSchema])
+    const toolState = new ToolStore(
+      () => handle.services.tools.list(),
+      [subagentToolSchema, ...windowToolSchemas],
+      () => listWorkspaceSkills(config.cwd),
+    )
     if (split !== undefined) {
       if (split.command.trim().startsWith('/agents')) {
         // Read-only: a listing decides no exit code; the run below still does.
@@ -4413,7 +4596,9 @@ const oneShot = async (prompt: string, explicitModel: string | undefined, explic
       } else {
         // What `/tools` prints, on stderr: stdout is the answer and may be piped.
         const snapshot = await toolState.reload()
-        const names = snapshot.enabled.map((record) => record.name)
+        const names = snapshot.enabled.map((record) =>
+          record.skill ? `${record.name} (${SKILL_MARKER})` : record.name,
+        )
         console.error(
           dim(
             `· tools · ${snapshot.inventoryKnown ? `${String(names.length)}/${String(snapshot.installedCount)} enabled` : 'inventory unavailable'}${names.length > 0 ? ` · ${names.join(', ')}` : ''}`,
@@ -4423,6 +4608,7 @@ const oneShot = async (prompt: string, explicitModel: string | undefined, explic
     }
     const outcome = await runTurn(runtime, handle, model, [], question, progress, {
       toolState,
+      images,
       cwd: config.cwd,
       sessionRoot: probableSessionRoot(config.cwd),
       agents,
@@ -4536,6 +4722,11 @@ const statusBar = (input: {
   context: TurnContext | undefined
   maxSteps: number
   tools: string
+  /**
+   * `plan 3/5`, or `plan !` for an unreadable file. Absent when the workspace
+   * has no plan: an empty segment would claim a document that does not exist.
+   */
+  plan: string | undefined
 }): string => {
   const columns = Math.max(20, terminalColumns())
   const parts = [
@@ -4548,6 +4739,7 @@ const statusBar = (input: {
     `steps ${stepLabel(input.maxSteps)}`,
     `tools ${input.tools}`,
   ]
+  if (input.plan !== undefined) parts.push(input.plan)
   // The status is a single physical row; anything wider would wrap into the
   // terminal's last row and scroll the tray away.
   const text = parts.join(' · ')
@@ -4577,6 +4769,16 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   let forceCompact = false
   let maxSteps = stepLimit(process.env['Z1_MAX_STEPS'])
   let contextWindow = Number(process.env['Z1_CONTEXT_WINDOW'] ?? '128000') || 128_000
+  /**
+   * The footer's plan segment: `plan 3/5`, `plan !`, or undefined when this
+   * workspace has no plan yet — a segment would claim a document that is not
+   * there. Read once per turn, never written.
+   */
+  let planSegment: string | undefined
+  /** The revision the last `plan · 3/5 · ▸ …` row reported. */
+  let lastPlanRevision: number | undefined
+  /** The revision `/plan` last printed rows at; a number is bound to it. */
+  let listedPlanRevision: number | undefined
 
   const branch = gitBranch(config.cwd)
 
@@ -4587,14 +4789,20 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   // wire `tools` array — derives from this object and nothing else.
   const probeApproval: ApprovalService = { request: async () => 'rejected' }
   const probeTools = async (): Promise<readonly ToolSchema[]> => {
-    const probe = await runtime.beginRun({ approval: probeApproval })
+    const probe = await runtime.beginRun({ approval: probeApproval, skills: emptySkillSurface() })
     try {
       return await probe.services.tools.list()
     } finally {
       await probe.dispose()
     }
   }
-  const tools = new ToolStore(probeTools, [subagentToolSchema])
+  const canReboot = typeof process.send === 'function' && process.connected
+  const canConfirmReboot = canReboot && Boolean(stdin.isTTY) && Boolean(stdout.isTTY)
+  const tools = new ToolStore(
+    probeTools,
+    [subagentToolSchema, ...windowToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
+    () => listWorkspaceSkills(config.cwd),
+  )
   const started = await tools.reload()
   if (!started.inventoryKnown) {
     console.log(`tools · unavailable (${started.listError ?? 'unknown error'})`)
@@ -4699,7 +4907,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
 
   let sessions: SessionStore | undefined
   try {
-    sessions = createSessionStore({ cwd: config.cwd, env: process.env })
+    sessions = createSessionStore({ cwd: config.cwd, env: process.env, onWarning: (message) => say(dim(message)) })
   } catch (error) {
     sessions = undefined
     sessionFailure('could not open the store', error)
@@ -4971,24 +5179,24 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
    * were built once for this directory, so a session from another checkout can
    * only be refused — never silently run against the wrong repository.
    */
-  const switchSession = (summary: SessionSummary): void => {
+  const switchSession = (id: string): void => {
     if (sessions === undefined) {
       say(red('sessions · the store is unavailable (see above)'))
       return
     }
-    if (summary.archived) {
-      say(`sessions · ${summary.name} is archived · /sessions unarchive ${summary.id} first`)
-      return
-    }
     let loaded: Session | undefined
     try {
-      loaded = sessions.load(summary.id)
+      loaded = sessions.load(id)
     } catch (error) {
-      sessionFailure(`could not read ${summary.id}`, error)
+      sessionFailure(`could not read ${id}`, error)
       return
     }
     if (loaded === undefined) {
-      say(red(`sessions · ${summary.id} disappeared while it was being opened`))
+      say(red(`sessions · ${id} disappeared while it was being opened`))
+      return
+    }
+    if (loaded.meta.archived) {
+      say(`sessions · ${loaded.meta.name} is archived · /sessions unarchive ${id} first`)
       return
     }
     // A transcript may be reopened from any directory in the same repository;
@@ -5276,7 +5484,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         if (lineWaiter !== undefined) {
           const waiter = lineWaiter
           lineWaiter = undefined
-          waiter('')
+          waiter(emptySubmission)
         }
       },
       complete,
@@ -5305,11 +5513,42 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   }
 
   const askLine = async (question: string): Promise<string> => {
-    if (composer === undefined) return nextLine(`\n${question} `)
+    if (composer === undefined) return (await nextLine(`\n${question} `)).text
     say(dim(question))
     return composer.ask(question)
   }
   const approval = consoleApproval(askLine)
+  let restart = false
+  const confirmReboot = canConfirmReboot
+    ? async (reason: string): Promise<boolean> => {
+        if (closed) return false
+        const signal = activeAbort?.signal
+        say(dim(`reboot · ${literalText(reason)}`))
+        const question = 'Restart Z1? [y/N]'
+        // A previously queued input line must never confirm a later restart.
+        const response = composer !== undefined
+          ? await askLine(question)
+          : await new Promise<string>((resolve) => {
+              const finish = ({ text }: Submission): void => {
+                signal?.removeEventListener('abort', cancel)
+                resolve(text)
+              }
+              const cancel = (): void => {
+                if (lineWaiter === finish) lineWaiter = undefined
+                finish(emptySubmission)
+              }
+              if (signal?.aborted) return cancel()
+              lineWaiter = finish
+              signal?.addEventListener('abort', cancel, { once: true })
+              rl?.setPrompt(`${question} `)
+              rl?.prompt()
+            })
+        if (closed || signal?.aborted) return false
+        const answer = response.trim().toLowerCase()
+        restart = ['y', 'yes', 'т', 'так'].includes(answer)
+        return restart
+      }
+    : undefined
 
   /**
    * `20/22` in the footer: what the agent can use, not just what is installed.
@@ -5331,8 +5570,76 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         context: lastContext,
         maxSteps,
         tools: toolCountLabel(),
+        plan: planSegment,
       }),
     )
+  }
+
+  /**
+   * Read `.z1/plan.json` again, for the footer, the post-turn row and `/plan`.
+   *
+   * The console reads the plan and never writes it (`plan-state.ts` has no write
+   * path): the agent owns the document, and a console edit would be a second
+   * writer racing `task.update`. A read is cheap and happens once per turn, once
+   * at startup, and once per `/plan`.
+   */
+  const refreshPlan = (): PlanFile => {
+    const file = readPlanFile(config.cwd)
+    planSegment =
+      file.kind === 'ok' ? planFooter(file.plan) : file.kind === 'error' ? 'plan !' : undefined
+    return file
+  }
+
+  /** What the plan renderers need but cannot know: the terminal's own geometry. */
+  const planRender = (): { columns: number; theme: ViewTheme } => ({
+    columns: terminalColumns(),
+    theme: viewTheme,
+  })
+
+  /**
+   * The one row a changed plan earns after a turn: `plan · 3/5 · ▸ tests`.
+   *
+   * Not the document again — a table reprinted after every turn would bury the
+   * answer the user asked for. The revision is the trigger, so a turn that
+   * called `plan.read` (or wrote nothing) prints nothing, and a turn that moved
+   * two tasks prints one row because the revision moved once per change.
+   */
+  const planChangedRow = (): string | undefined => {
+    const file = refreshPlan()
+    if (file.kind !== 'ok') return undefined
+    if (file.plan.revision === lastPlanRevision) return undefined
+    lastPlanRevision = file.plan.revision
+    return planSummary(file.plan, planRender())
+  }
+
+  /**
+   * `/plan` and `/plan <n|id>`: the document as the file has it right now.
+   *
+   * A row number is bound to the revision it was printed at, the way `/tools`
+   * binds a number to its snapshot: after a `task.update` row 2 is a different
+   * task, so the stale number is refused instead of quietly opening the wrong
+   * one. An id always resolves, because an id is the document's own name for a
+   * task and does not move. Both rules live in `plan-state.ts` (with the exact
+   * message) so the refusal is covered by a test rather than only by a pty.
+   */
+  const printPlan = (rest: string): void => {
+    const file = refreshPlan()
+    const render = planRender()
+    if (file.kind !== 'ok') {
+      for (const line of planNoticeLines(file, render)) say(line)
+      refreshStatus()
+      return
+    }
+    if (rest === '') {
+      for (const line of planHeaderLines(file.plan, render)) say(line)
+      listedPlanRevision = file.plan.revision
+      refreshStatus()
+      return
+    }
+    for (const line of planTaskLines(file.plan, rest, { ...render, listedRevision: listedPlanRevision })) {
+      say(line)
+    }
+    refreshStatus()
   }
 
   /**
@@ -5371,13 +5678,13 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         row.state === 'enabled' ? green('on ') : row.state === 'disabled' ? yellow('off') : red('del')
       const prefix = `  ${String(index + 1).padStart(indexWidth)}  ${state}  `
       const description = (row.description.split('\n')[0] ?? '').trim()
-      const room = Math.max(8, terminalColumns() - displayCells(prefix) - nameWidth - 2)
-      const suffix = description.length > 0 ? `  ${dim(fit(description, room))}` : ''
       const missing = row.installed ? '' : dim(' (not installed)')
       // A system tool is listed like the others but cannot be deleted; say so
       // where the user decides, not only when a delete is refused.
-      const owned = row.system ? dim(' · system') : ''
-      say(`${prefix}${padTo(fit(row.name, nameWidth), nameWidth)}${suffix}${missing}${owned}`)
+      const owned = row.skill ? dim(` · ${SKILL_MARKER}`) : row.system ? dim(' · system') : ''
+      const room = Math.max(0, terminalColumns() - displayCells(prefix) - nameWidth - displayCells(missing) - displayCells(owned) - 2)
+      const suffix = description.length > 0 && room > 0 ? `  ${dim(fit(description, room))}` : ''
+      say(`${prefix}${padTo(fit(row.name, nameWidth), nameWidth)}${missing}${owned}${suffix}`)
     }
     if (deleted > 0) {
       say(dim('  deleted tools stay installed but are hidden from the agent.'))
@@ -5410,6 +5717,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       state: record.state,
       installed: record.installed,
       system: record.system,
+      skill: record.skill !== undefined,
     }))
 
   /**
@@ -5714,7 +6022,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         })),
         (id) => {
           const summary = rows.find((row) => row.id === id)
-          if (summary !== undefined) switchSession(summary)
+          if (summary !== undefined) switchSession(summary.id)
         },
         currentIndex >= 0 ? currentIndex : 0,
         (action, id) => {
@@ -6024,7 +6332,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       say(resolved.message)
       return
     }
-    switchSession(resolved.summary)
+    switchSession(resolved.summary.id)
   }
 
   /**
@@ -6051,6 +6359,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
 
   type CommandResult = 'continue' | 'exit'
   type CommandHandler = (raw: string, rest: string) => CommandResult | Promise<CommandResult>
+  let pendingClipboardImages: DraftImage[] = []
 
   /**
    * One handler per name; `COMMANDS` above is the only list. The dispatcher
@@ -6058,6 +6367,29 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
    * both report the table's text instead of a second copy of it.
    */
   const handlers: Record<string, CommandHandler> = {
+    '/paste': async (): Promise<CommandResult> => {
+      if (composer !== undefined) {
+        await composer.pasteClipboard()
+      } else {
+        try {
+          const clipboard = await readClipboard()
+          if (!('image' in clipboard)) {
+            say(dim('The clipboard has no image.'))
+          } else {
+            const images = [...pendingClipboardImages, clipboard.image]
+            const issue = checkDraftImages(images)
+            if (issue !== undefined) say(red(issue))
+            else {
+              pendingClipboardImages = images
+              say(dim(`Attached ${clipboard.image.name} to the next prompt`))
+            }
+          }
+        } catch (error) {
+          say(red(error instanceof Error ? error.message : String(error)))
+        }
+      }
+      return 'continue'
+    },
     '/help': () => {
       printHelp(say)
       return 'continue'
@@ -6072,6 +6404,15 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       return 'exit'
     },
     '/quit': async (): Promise<CommandResult> => {
+      await cancelChildrenForExit()
+      return 'exit'
+    },
+    '/reboot': async (): Promise<CommandResult> => {
+      if (!canReboot) {
+        say(red('reboot · start Z1 through the z1 launcher to enable restarting'))
+        return 'continue'
+      }
+      restart = true
       await cancelChildrenForExit()
       return 'exit'
     },
@@ -6205,6 +6546,12 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       await handleWeb(raw)
       return 'continue'
     },
+    '/plan': (_raw, rest) => {
+      // Read-only: the handler renders the file and returns. Nothing here
+      // writes `.z1/plan.json`, on purpose — the agent is its only writer.
+      printPlan(rest)
+      return 'continue'
+    },
     '/context': () => {
       if (lastContext === undefined) {
         say('context · no completed turn yet')
@@ -6291,6 +6638,14 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     return 'continue'
   }
 
+  // The footer's plan segment exists before the first prompt: a workspace that
+  // already has a plan shows `plan 3/5` from the first turn, and a plan already
+  // at revision N must not earn a post-turn row for not having changed.
+  const startupPlan = refreshPlan()
+  if (startupPlan.kind === 'ok') lastPlanRevision = startupPlan.plan.revision
+  const reopenId = process.env['Z1_REOPEN_SESSION']
+  if (reopenId !== undefined) switchSession(reopenId)
+
   // A terminal drag emits many SIGWINCH events; clear and repaint once.
   let resizeTimer: NodeJS.Timeout | undefined
   process.on('SIGWINCH', () => {
@@ -6330,12 +6685,15 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       // A trailing backslash continues on the next line in the readline path
       // (a pipe, or `Z1_TRAY=off`); the composer has a real newline key.
       let line = ''
+      let images: readonly DraftImage[] = []
       if (composer !== undefined) {
-        line = await nextLine('')
+        const submission = await nextLine('')
+        line = submission.text
+        images = submission.images
       } else {
         for (;;) {
           const promptText = rl?.terminal === true ? (line.length === 0 ? dim('> ') : dim('… ')) : ''
-          const chunk = await nextLine(promptText)
+          const { text: chunk } = await nextLine(promptText)
           if (chunk.endsWith('\\')) {
             line += `${chunk.slice(0, -1)}\n`
             continue
@@ -6345,7 +6703,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         }
       }
       line = line.trim()
-      if (line.length === 0) continue
+      if (line.length === 0 && images.length === 0) continue
 
       // 2b: the session woke itself because a background child settled. The
       // report is the turn's seed (printed by `runTurn` as a marked block), so
@@ -6429,6 +6787,17 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         }
       }
 
+      if (!autoDelivery && composer === undefined) images = pendingClipboardImages
+      if (images.length > 0 && !isVisionModel(model.provider, model.model, process.env)) {
+        say(red(visionRefusal(model.provider, model.model, images.length)))
+        composer?.restoreSubmission(line, images)
+        continue
+      }
+      if (!autoDelivery && composer === undefined) pendingClipboardImages = []
+      for (const image of images) {
+        const { width, height } = image.content.header
+        say(dim(`image · ${image.name} · ${width}×${height}`))
+      }
       composer?.setBusy(true)
       // A queued prompt may start while a command picker is open; a running turn
       // owns the transcript, so those pickers must not float over it. The
@@ -6443,7 +6812,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         // `model` is the turn's own handle: the run passes it to the host hooks
         // that make a model call of their own (today `tool.create`), so a tool
         // proposal is billed and journaled like the turn that asked for it.
-        const handle = await runtime.beginRun({ approval, model })
+        const handle = await runtime.beginRun({ approval, model, skills: emptySkillSurface() })
         // The first prompt of a conversation creates its session; later prompts
         // keep using it. A store failure returns undefined and the turn still runs.
         const activeSession = ensureSession()
@@ -6477,6 +6846,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
                 },
           agents,
           viewMode,
+          images,
+          confirmReboot,
         })
         forceCompact = false
         history = outcome.history
@@ -6489,7 +6860,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           activeSession === undefined
             ? true
             : saveTurn(activeSession, outcome.history, outcome.runId)
-        if (activeSession !== undefined) {
+        if (!restart && activeSession !== undefined) {
           // Only a new, unnamed session gets an AI title; a loaded transcript
           // keeps the name it already has.
           if (kept && outcome.status === 'completed' && currentSession !== undefined) {
@@ -6512,6 +6883,11 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           }
         }
         progress.closeLine()
+        // The plan is the agent's document, so the console reports that it moved
+        // — one dim row, never the table again. A turn that left the revision
+        // alone prints nothing.
+        const planRow = planChangedRow()
+        if (planRow !== undefined) progress.print(dim(planRow))
       } finally {
           await handle.dispose()
           // The turn no longer owns delivery: a settle that arrived during it is
@@ -6522,6 +6898,10 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       } finally {
         composer?.setBusy(false)
       }
+      if (restart) {
+        await cancelChildrenForExit()
+        break
+      }
     }
   } finally {
     composer?.close()
@@ -6531,19 +6911,20 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     restoreTerminal()
     await runtime.close()
   }
+  if (restart) await notifyLauncher(currentSession?.meta.id, modelPinned ? modelLabel(model) : undefined)
 }
 
 const options = parseArgs()
 
 if (options.once !== undefined) {
-  oneShot(options.once, options.model, options.view)
+  oneShot(options.once, options.model, options.view, options.imagePaths)
     .then(code => { process.exitCode = code })
     .catch(error => {
       console.error(error instanceof Error ? error.message : String(error))
       process.exitCode = 1
     })
 } else {
-  interactive(options.model, options.view).catch(error => {
+  interactive(process.env['Z1_REOPEN_MODEL'] ?? options.model, options.view).catch(error => {
     console.error(error instanceof Error ? error.message : String(error))
     process.exitCode = 1
   })

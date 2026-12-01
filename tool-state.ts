@@ -22,7 +22,7 @@
  * whatever the module now returns third.
  */
 
-import type { SubagentCallGuard, ToolService } from './sdk.ts'
+import type { SkillRecord, SubagentCallGuard, ToolService } from './sdk.ts'
 
 import {
   emptyToolPreferences,
@@ -77,6 +77,8 @@ export interface ToolRecord {
    * See {@link SYSTEM_TOOL_NAMES}.
    */
   readonly system: boolean
+  /** An instruction pack managed by the tool picker, with no wire schema. */
+  readonly skill?: SkillRecord
   readonly schema?: ToolSchema
 }
 
@@ -86,7 +88,7 @@ export interface ToolSnapshot {
   /** `state === 'enabled'` and installed: exactly what the agent may use. */
   readonly enabled: readonly ToolRecord[]
   /**
-   * The same set as wire schemas, built once: the system prompt and the
+   * The callable subset, built once: the system prompt and the
    * request's `tools` array are literally this array, so they cannot drift.
    * Includes host-composed tools such as `subagent`.
    */
@@ -123,6 +125,7 @@ export class ToolState {
    */
   #hostSchemas: readonly ToolSchema[]
   #schemas: readonly ToolSchema[] = []
+  #skills: readonly SkillRecord[] = []
   #loaded: LoadedToolPreferences
   #inventoryKnown = false
   #listError: string | undefined
@@ -137,6 +140,7 @@ export class ToolState {
   constructor(
     list: () => Promise<readonly ToolSchema[]>,
     hostSchemas: readonly ToolSchema[] = [],
+    private readonly listSkills: () => readonly SkillRecord[] = () => [],
   ) {
     this.#list = list
     this.#hostSchemas = hostSchemas
@@ -164,7 +168,7 @@ export class ToolState {
   }
 
   #installedNames(): readonly string[] {
-    return this.#installedSchemas().map((tool) => tool.name)
+    return this.#snapshot.records.filter((record) => record.installed).map((record) => record.name)
   }
 
   /** What every view renders. Frozen; identity is stable until something changes. */
@@ -207,6 +211,20 @@ export class ToolState {
         }),
       )
     }
+    for (const skill of this.#skills) {
+      const name = `skill.${skill.name}`
+      if (installed.has(name)) continue
+      installed.add(name)
+      const state = toolState(prefs, name)
+      records.push(Object.freeze({
+        name,
+        description: skill.description,
+        state: state === 'enabled' && skill.state === 'disabled' ? 'disabled' : state,
+        installed: true,
+        system: false,
+        skill,
+      }))
+    }
     for (const [name, entry] of Object.entries(prefs.tools)) {
       if (installed.has(name)) continue
       records.push(
@@ -223,9 +241,9 @@ export class ToolState {
     return Object.freeze({
       records: Object.freeze(records),
       enabled: Object.freeze(enabled),
-      enabledSchemas: Object.freeze(enabled.map((record) => record.schema!)),
+      enabledSchemas: Object.freeze(enabled.flatMap((record) => record.schema === undefined ? [] : [record.schema])),
       moduleSchemas: Object.freeze([...this.#schemas]),
-      installedCount: schemas.length,
+      installedCount: installed.size,
       revision: this.#revision,
       prefs,
       ...(this.#loaded.error === undefined ? {} : { error: this.#loaded.error }),
@@ -239,11 +257,11 @@ export class ToolState {
     // The first successful inventory is the startup listing; after that the
     // shown order is pinned, so a refresh makes old numbers stale instead of
     // silently re-binding them to the new module order.
+    this.#snapshot = this.#build()
     if (!this.#listed && this.#inventoryKnown) {
       this.#listing = { revision: this.#revision, names: this.#installedNames() }
       this.#listed = true
     }
-    this.#snapshot = this.#build()
     return this.#snapshot
   }
 
@@ -261,8 +279,11 @@ export class ToolState {
     if (this.#pending !== undefined) return this.#pending
     const source = list ?? this.#list
     const run = (async (): Promise<ToolSnapshot> => {
+      let toolsChanged = false
       try {
-        const listed = await source()
+        // Restarting the console belongs to its confirmation flow, even if an
+        // installed module declares a tool using the same name.
+        const listed = (await source()).filter((tool) => tool.name !== 'reboot')
         const before = this.#schemas.map((tool) => tool.name).join('\u0000')
         const after = listed.map((tool) => tool.name).join('\u0000')
         this.#schemas = Object.freeze([...listed])
@@ -271,11 +292,16 @@ export class ToolState {
         // A per-turn reload usually returns the same order; keeping the revision
         // means a number printed before the turn is still the same row. A real
         // install/uninstall/order change bumps it and makes old numbers stale.
-        if (before !== after) this.#revision += 1
+        toolsChanged = before !== after
       } catch (error) {
         this.#inventoryKnown = false
         this.#listError = reason(error)
       }
+      const skills = this.listSkills()
+      const skillsChanged = skills.length !== this.#skills.length ||
+        skills.some((skill, index) => skill.name !== this.#skills[index]?.name)
+      if (toolsChanged || skillsChanged) this.#revision += 1
+      this.#skills = skills
       this.#loaded = loadToolPreferences()
       return this.#refresh()
     })()

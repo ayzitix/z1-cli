@@ -2,13 +2,15 @@
 /**
  * z1 launcher: resolve the SDK, pick the entry point, and hand the terminal to
  * tsx. The console (`chat.ts`) is the default; `tools` is the inventory command
- * from this repository; the SDK commands go to the SDK's own CLI.
+ * and `logs` the per-function log command, both from this repository; the SDK
+ * commands go to the SDK's own CLI.
  */
 
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { parseRestartMessage, REBOOT_EXIT_CODE } from './reboot.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const sdk = resolve(process.env['Z1_SDK_REPO']?.trim() || join(here, '..', 'z1-sdk'))
@@ -78,6 +80,14 @@ if (first === 'tool') {
 } else if (first === 'tools') {
   entry = join(here, 'tools.ts')
   pass = args.slice(1)
+} else if (first === 'logs') {
+  // In-process: the reader prints through stdout.write and a spawned child
+  // would lose that output when this process exits first. It ends the launch -
+  // the branch below would otherwise still spawn the console with `logs` as an
+  // argument ("chat: unknown argument logs").
+  const { runLogMain } = await import('./logs.ts')
+  runLogMain()
+  process.exit(process.exitCode ?? 0)
 } else if (first === 'chat') {
   pass = args.slice(1)
 } else if (first === 'ask') {
@@ -89,21 +99,38 @@ if (first === 'tool') {
   pass = ['--once', args.join(' ')]
 }
 
-const child = nodeEntry === undefined
-  ? spawn(process.execPath, [tsx, '--tsconfig', runtimeConfig, entry, ...pass], {
-      stdio: 'inherit',
-      env: { ...process.env, Z1_SDK_REPO: sdk },
-    })
-  : spawn(process.execPath, [nodeEntry, ...pass], {
-      stdio: 'inherit',
-      env: { ...process.env, Z1_TOOL_SDK_PATH: resolveToolSdk() ?? '' },
-    })
+const interactive = nodeEntry === undefined && entry === join(here, 'chat.ts') &&
+  !pass.some((arg) => arg === '--once' || arg === '--help' || arg === '-h')
 
-child.on('error', (error) => {
-  console.error(`z1: ${error.message}`)
-  process.exitCode = 1
-})
+function launch(restart) {
+  const env = {
+    ...process.env,
+    Z1_SDK_REPO: sdk,
+    ...(nodeEntry === undefined ? {} : { Z1_TOOL_SDK_PATH: resolveToolSdk() ?? '' }),
+  }
+  // Only the launcher's IPC can carry the reopen request to a fresh console.
+  delete env.Z1_REOPEN_SESSION
+  delete env.Z1_REOPEN_MODEL
+  if (restart?.sessionId !== undefined) env.Z1_REOPEN_SESSION = restart.sessionId
+  if (restart?.model !== undefined) env.Z1_REOPEN_MODEL = restart.model
+  const argv = interactive
+    ? ['--import', pathToFileURL(join(dirname(tsx), 'loader.mjs')).href, entry, ...pass]
+    : nodeEntry === undefined ? [tsx, '--tsconfig', runtimeConfig, entry, ...pass] : [nodeEntry, ...pass]
+  if (interactive) env.TSX_TSCONFIG_PATH = runtimeConfig
+  const child = spawn(process.execPath, argv, {
+    stdio: interactive ? ['inherit', 'inherit', 'inherit', 'ipc'] : 'inherit',
+    env,
+  })
+  let next
+  if (interactive) child.on('message', (message) => { next ??= parseRestartMessage(message) })
+  child.on('error', (error) => {
+    console.error(`z1: ${error.message}`)
+    process.exitCode = 1
+  })
+  child.on('close', (code) => {
+    if (code === REBOOT_EXIT_CODE && next !== undefined) launch(next)
+    else process.exitCode = code ?? 1
+  })
+}
 
-child.on('exit', (code) => {
-  process.exitCode = code ?? 1
-})
+launch()

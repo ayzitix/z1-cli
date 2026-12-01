@@ -15,7 +15,14 @@ const snapshot = (options: {
   const offNames = options.off ?? []
   const deletedNames = options.deleted ?? []
   const record = (name: string, state: ToolRecord['state'], installed = true): ToolRecord =>
-    Object.freeze({ name, description: `${name} tool`, state, installed })
+    Object.freeze({
+      name,
+      description: `${name} tool`,
+      state,
+      installed,
+      system: false,
+      ...(installed ? { schema: { name, description: `${name} tool` } } : {}),
+    })
   const records: ToolRecord[] = [
     ...enabledNames.map((name) => record(name, 'enabled')),
     ...offNames.map((name) => record(name, 'disabled')),

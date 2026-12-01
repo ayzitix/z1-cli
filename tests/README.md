@@ -48,11 +48,9 @@ published only for a verified pid while a stranger's healthy listener leaves the
 hint unset, and a verified start that times out writes a failure marker so
 `webSearchStatus` answers `failed` instead of `starting` forever.
 
-`session-root.test.mts`: the prompt's session root, resolved read-only. A repo
-whose `z1/` is a populated non-session tree (the SDK checkout) reports
-`<dataHome>/z1/projects/<name>-<sha1>/z1`, an owned or empty `z1/` is reported
-in place, `Z1_SESSIONS_DIR` wins with `~` expansion, a foreign override falls
-back, and resolving any of them creates no directory.
+`session-root.test.mts`: the prompt's session root, resolved read-only.
+It defaults to `.z1/transcripts/`, with overrides and fallback handled by
+the SDK. Resolution creates no directory and moves no old store.
 
 `project-context.test.mts`: the project's own rules in the system prompt. A repo
 with `.git` at the top carries three `AGENTS.md` files from the root down to the

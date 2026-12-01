@@ -130,7 +130,6 @@ const grouped: Record<string, string> = {
   'git.status': 'git',
   'git.diff': 'git',
   'git.log': 'git',
-  'todo.read': 'todos',
 }
 const ungrouped = [
   'write',
@@ -138,6 +137,9 @@ const ungrouped = [
   'apply_patch',
   'mkdir',
   'move',
+  // A retired name still renders a row in a stored transcript, and it is no
+  // longer a family: nothing folds a todo read into `todos · N` any more.
+  'todo.read',
   'todo.write',
   'shell',
   'process.start',
@@ -147,11 +149,17 @@ const ungrouped = [
   'system.info',
   'web.status',
   'mystery.tool',
+  // Plan calls are decisions: folding two `task.update` rows into one would
+  // hide which task changed and to what, which is the whole content of the row.
+  'plan.read',
+  'plan.write',
+  'task.update',
+  'task.remove',
 ]
 assert.equal(
   Object.keys(grouped).length + ungrouped.length,
-  28,
-  'the matrix covers the 27 known names plus one unknown',
+  32,
+  'the matrix covers the 31 known names plus one unknown',
 )
 for (const [name, family] of Object.entries(grouped)) {
   assert.equal(familyOf(name), family, `${name} groups as ${family}`)
@@ -203,7 +211,7 @@ assert.equal(resultLine({ ok: true }), undefined)
   // A call reads as a verb and its target, never as the argument JSON.
   assert.deepEqual(lines(start(s, 'read', 'p1', '{"path":"a.ts"}')), ['⬢ Read a.ts'])
   assert.deepEqual(lines(end(s, 'p1', { durationMs: 12, size: 4 })), ['  ⎿  ✓ 12ms · 4 B'])
-  assert.deepEqual(lines(start(s, 'todo.read', 'p2', '{}')), ['⬢ Todo'])
+  assert.deepEqual(lines(start(s, 'plan.read', 'p2', '{}')), ['⬢ Plan'])
   assert.deepEqual(lines(end(s, 'p2', { ok: false, error: 'ENOENT', durationMs: 12 })), ['  ⎿  ✗ ENOENT · 12ms'])
   assert.deepEqual(lines(viewEvent(s, { type: 'node.failed', path: 'loop/1/chat', error: 'boom' }, ctx())), [
     '  ⎿  ✗ loop/1/chat · boom',
@@ -369,6 +377,23 @@ assert.equal(resultLine({ ok: true }), undefined)
   start(s, 'read', 'p1', '{"path":"src/a.ts"}')
   end(s, 'p1', { durationMs: 12, size: 4 })
   assert.deepEqual(lines(viewNotice(s, ctx())), ['⬢ Read src/a.ts · ✓'])
+}
+{
+  // The plan tools are barriers too, and for a stronger reason than `write`:
+  // `task.update` *is* the decision. Medium must print it, never fold it, and
+  // the reads on either side keep their own rows.
+  const s = state('medium')
+  start(s, 'read', 'p1', '{"path":"a.ts"}')
+  end(s, 'p1', { durationMs: 12 })
+  const barrier = start(s, 'task.update', 'p2', '{"id":"tests","status":"in_progress"}')
+  const closed = end(s, 'p2', { durationMs: 12 })
+  start(s, 'plan.write', 'p3', '{"tasks":[{"title":"a"}]}')
+  const written = end(s, 'p3', { durationMs: 12 })
+  start(s, 'read', 'p4', '{"path":"b.ts"}')
+  assert.deepEqual(lines(barrier), ['⬢ Read a.ts · ✓'], 'the plan call closes the read group first')
+  assert.deepEqual(lines(closed), ['⬢ Task tests → in_progress · ✓'])
+  assert.deepEqual(lines(written), ['⬢ Plan write +1 task · ✓'], 'the plan write is its own row')
+  assert.deepEqual(lines(viewNotice(s, ctx())), [], 'and the read after it opened a new group')
 }
 {
   const s = state('medium')

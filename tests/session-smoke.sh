@@ -43,18 +43,18 @@ mkdir -p "$repo"
 git -C "$repo" init -q
 
 # One turn creates the session file; the repository must stay clean because
-# the store adds z1/ to .git/info/exclude.
+# the store adds .z1/transcripts/ to .git/info/exclude.
 run_chat "$repo" "$tmp/runs-a.db" $'hello\n/exit\n' >"$tmp/a.out" 2>"$tmp/a.err" || {
   echo "FAIL: first session run exited non-zero" >&2
   sed -n '1,20p' "$tmp/a.err" >&2
   exit 1
 }
-if ! find "$repo/z1/sessions" -name events.jsonl -print -quit | grep -q .; then
+if ! find "$repo/.z1/transcripts/sessions" -name events.jsonl -print -quit | grep -q .; then
   echo "FAIL: no session was saved" >&2
   exit 1
 fi
 if [ -n "$(git -C "$repo" status --porcelain)" ]; then
-  echo "FAIL: z1/ dirtied git status" >&2
+  echo "FAIL: session data dirtied git status" >&2
   git -C "$repo" status --porcelain >&2
   exit 1
 fi
@@ -73,7 +73,7 @@ fi
 
 python3 - "$repo" <<'PY'
 import glob, json, sys
-metas = glob.glob(sys.argv[1] + '/z1/sessions/*/meta.json')
+metas = glob.glob(sys.argv[1] + '/.z1/transcripts/sessions/*/meta.json')
 if len(metas) != 1:
     raise SystemExit(f'expected one session, found {len(metas)}')
 meta = json.load(open(metas[0]))
@@ -92,7 +92,7 @@ fi
 # its name, and only the turns may go.
 python3 - "$repo" "$tmp/before.json" <<'PY'
 import glob, json, sys
-metas = glob.glob(sys.argv[1] + '/z1/sessions/*/meta.json')
+metas = glob.glob(sys.argv[1] + '/.z1/transcripts/sessions/*/meta.json')
 meta = json.load(open(metas[0]))
 json.dump({'id': meta['id'], 'name': meta['name']}, open(sys.argv[2], 'w'))
 PY
@@ -114,7 +114,7 @@ done
 python3 - "$repo" "$tmp/before.json" <<'PY'
 import glob, json, os, sys
 before = json.load(open(sys.argv[2]))
-metas = glob.glob(sys.argv[1] + '/z1/sessions/*/meta.json')
+metas = glob.glob(sys.argv[1] + '/.z1/transcripts/sessions/*/meta.json')
 if len(metas) != 1:
     raise SystemExit(f'after /clear expected one session, found {len(metas)}')
 meta = json.load(open(metas[0]))
@@ -143,7 +143,7 @@ run_chat "$repo" "$tmp/runs-e.db" $'/sessions 1\nthird\n/exit\n' >"$tmp/e.out" 2
 python3 - "$repo" "$tmp/before.json" <<'PY'
 import glob, json, sys
 before = json.load(open(sys.argv[2]))
-metas = glob.glob(sys.argv[1] + '/z1/sessions/*/meta.json')
+metas = glob.glob(sys.argv[1] + '/.z1/transcripts/sessions/*/meta.json')
 if len(metas) != 1:
     raise SystemExit(f'after post-clear prompt expected one session, found {len(metas)}')
 meta = json.load(open(metas[0]))
@@ -166,7 +166,7 @@ python3 - "$repo" "$tmp/before.json" "$prompt" <<'PY'
 import glob, json, re, sys
 before = json.load(open(sys.argv[2]))
 prompt = sys.argv[3]
-metas = glob.glob(sys.argv[1] + '/z1/sessions/*/meta.json')
+metas = glob.glob(sys.argv[1] + '/.z1/transcripts/sessions/*/meta.json')
 if len(metas) != 2:
     raise SystemExit(f'after /new expected two sessions, found {len(metas)}')
 rows = [json.load(open(path)) for path in metas]
@@ -200,9 +200,9 @@ if ! grep -q 'already empty' "$tmp/g.out"; then
   sed -n '1,30p' "$tmp/g.out" >&2
   exit 1
 fi
-if [ -d "$empty/z1/sessions" ] && find "$empty/z1/sessions" -name meta.json -print -quit | grep -q .; then
+if [ -d "$empty/.z1/transcripts/sessions" ] && find "$empty/.z1/transcripts/sessions" -name meta.json -print -quit | grep -q .; then
   echo "FAIL: /clear with no session created a session directory" >&2
-  find "$empty/z1/sessions" -name meta.json >&2
+  find "$empty/.z1/transcripts/sessions" -name meta.json >&2
   exit 1
 fi
 
@@ -295,14 +295,14 @@ for needle in \
   fi
 done
 
-# `--once` is a one-liner and must not leave a z1/ directory.
+# `--once` is a one-liner and must not create a transcript store.
 once="$tmp/once"
 mkdir -p "$once"
 git -C "$once" init -q
 run_once "$once" "$tmp/runs-c.db" >/dev/null 2>&1 || true
-if [ -e "$once/z1" ]; then
-  echo "FAIL: --once created z1/" >&2
+if [ -e "$once/.z1/transcripts" ] || [ -e "$once/z1" ]; then
+  echo "FAIL: --once created a transcript store" >&2
   exit 1
 fi
 
-echo "PASS: sessions save, list, resume, /clear in place, /new unnamed, a stale turn is refused after a concurrent clear, stay out of git; --once leaves no z1/"
+echo "PASS: sessions save, list, resume, /clear in place, /new unnamed, a stale turn is refused after a concurrent clear, stay out of git; --once leaves no transcript store"

@@ -19,6 +19,25 @@ const nested = ownStateText({ cwd, sessionRoot: join(cwd, 'state', 'deep', 'z1')
 assert.ok(nested.includes('`state/deep/z1/`'), 'a nested root keeps its subdirectories')
 assert.ok(nested.includes(`${OWN_STATE_HEADING}\n\n`), 'the heading is always first')
 
+// The plan is z1's state, not project content: the section names the file and
+// the tools that change it, and it says the old list was migrated rather than
+// deleted — a model that finds `.z1/todos.json` must not think it is live data.
+const planFiles = ownStateText({ cwd, sessionRoot: join(cwd, 'z1') })
+assert.ok(planFiles.includes('.z1/plan.json'), 'the plan file is named')
+for (const tool of ['plan.read', 'plan.write', 'task.update', 'task.remove']) {
+  assert.ok(planFiles.includes(`\`${tool}\``), `${tool} is named`)
+}
+assert.ok(!/`todo\.(read|write)`/.test(planFiles), 'the retired todo tools are not advertised')
+assert.ok(planFiles.includes('migrated'), 'the old todo list is described as migrated')
+assert.equal(
+  planFiles.match(/\.z1\/todos\.json/g)?.length,
+  1,
+  'the old file is mentioned once, as a leftover rather than a file to edit',
+)
+assert.ok(planFiles.includes('task plan'), 'the plan is named as z1 state')
+assert.ok(bodyLines(planFiles).length <= 10, 'the plan guidance fits the ten-line budget')
+assert.ok(bodyLines(ownStateText({ cwd })).length <= 10, 'the root-less variant too')
+
 // Root outside: absolute, and never a `..` the model could resolve into a sibling.
 for (const outside of ['/home/me/other/z1', '/tmp/somewhere/z1']) {
   const text = ownStateText({ cwd, sessionRoot: outside })

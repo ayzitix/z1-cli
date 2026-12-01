@@ -1,10 +1,5 @@
 /**
  * The prompt's session root, derived without creating it.
- *
- * The real bug: a repo with a non-session `z1/` (the SDK checkout) stores
- * transcripts under `~/.local/share/z1/projects/<name>-<hash>/z1`, but the
- * prompt's guess only looked at `<repo>/z1` and gave up. The model was then
- * told about `.z1/` and nothing else — exactly when the path mattered.
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -43,31 +38,32 @@ const expectedFallback = (repo: string): string => {
 {
   const repo = repoWith('z1-sdk', ['packages/agent/src/index.ts', 'README.md'])
   const root = probableSessionRoot(repo, env)
-  assert.equal(root, expectedFallback(repo), 'a foreign z1/ falls back to the per-project root')
+  assert.equal(root, join(repo, '.z1', 'transcripts'), 'a source directory does not affect the new store')
   assert.equal(existsSync(root), false, 'resolving the prompt path created nothing')
-  assert.equal(root.includes(`${basename(repo)}-`), true, 'the fallback carries the repo name')
 }
 
-// 2. A session root (the marker) is claimed as-is, even when it is populated.
+// 2. Resolving the future location never moves legacy data.
 {
   const repo = repoWith('marked', ['.z1-sessions', 'sessions/one/meta.json'])
-  assert.equal(probableSessionRoot(repo, env), join(resolve(repo), 'z1'), 'an owned z1/ is the root')
+  assert.equal(probableSessionRoot(repo, env), join(repo, '.z1', 'transcripts'))
+  assert.ok(existsSync(join(repo, 'z1', 'sessions', 'one', 'meta.json')))
+  assert.ok(!existsSync(join(repo, '.z1')))
 }
 
-// 3. An empty `z1/` is claimable: that is where the store creates the marker.
+// 3. A project with an existing state directory keeps the same default.
 {
   const repo = join(base, 'empty-z1')
   mkdirSync(join(repo, '.git'), { recursive: true })
-  mkdirSync(join(repo, 'z1'), { recursive: true })
-  assert.equal(probableSessionRoot(repo, env), join(resolve(repo), 'z1'), 'an empty z1/ is the root')
+  mkdirSync(join(repo, '.z1'), { recursive: true })
+  assert.equal(probableSessionRoot(repo, env), join(repo, '.z1', 'transcripts'))
 }
 
-// 4. A missing `z1/` is the root the store would create.
+// 4. A missing `.z1/` is reported without creating anything.
 {
   const repo = join(base, 'no-z1')
   mkdirSync(join(repo, '.git'), { recursive: true })
-  assert.equal(probableSessionRoot(repo, env), join(resolve(repo), 'z1'), 'a missing z1/ is the future root')
-  assert.equal(existsSync(join(repo, 'z1')), false, 'and it was not created')
+  assert.equal(probableSessionRoot(repo, env), join(repo, '.z1', 'transcripts'))
+  assert.equal(existsSync(join(repo, '.z1')), false)
 }
 
 // 5. `Z1_SESSIONS_DIR` wins, with `~` expanded exactly like the SDK.
@@ -98,7 +94,7 @@ const expectedFallback = (repo: string): string => {
 {
   const repo = join(base, 'fake-sessions')
   mkdirSync(join(repo, '.git'), { recursive: true })
-  mkdirSync(join(repo, 'z1', 'sessions'), { recursive: true })
+  mkdirSync(join(repo, '.z1', 'transcripts', 'sessions'), { recursive: true })
   assert.equal(
     probableSessionRoot(repo, env),
     expectedFallback(repo),
@@ -106,12 +102,12 @@ const expectedFallback = (repo: string): string => {
   )
 }
 
-// 8. Outside a repo, the walk stops at cwd and the fallback is keyed on it.
+// 8. Outside a repo, use .z1 in the workspace.
 {
   const plain = join(base, 'plain')
   mkdirSync(join(plain, 'z1'), { recursive: true })
   writeFileSync(join(plain, 'z1', 'notes.txt'), 'x')
-  assert.equal(probableSessionRoot(plain, env), expectedFallback(plain), 'no repo root still has a fallback')
+  assert.equal(probableSessionRoot(plain, env), join(plain, '.z1', 'transcripts'))
 }
 
-console.log('session-root tests passed (foreign z1/, override, fallback hash, no mkdir)')
+console.log('session-root tests passed (project state, legacy path, override, fallback, no writes)')

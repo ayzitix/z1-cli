@@ -154,7 +154,7 @@ else
   git -C "$failrepo" init -q
   printf 'hello\n/exit\n' | ( cd "$failrepo" && env "${env_args[@]}" \
     "Z1_DB=$tmp/fail-a.db" "Z1_TOOLS_FILE=$tmp/tools.json" "$TSX" "$CHAT" ) >/dev/null 2>&1
-  session="$(find "$failrepo/z1/sessions" -maxdepth 1 -mindepth 1 -type d | head -1)"
+  session="$(find "$failrepo/.z1/transcripts/sessions" -maxdepth 1 -mindepth 1 -type d | head -1)"
   if [ -z "$session" ] || [ ! -f "$session/events.jsonl" ]; then
     echo "FAIL: the failing-store case could not create a session to protect" >&2
     exit 1

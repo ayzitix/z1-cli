@@ -2,10 +2,8 @@
  * The one system-prompt section that draws the line between the workspace's
  * project files and z1's own state.
  *
- * Two directories exist in (or beside) every project and neither is project
- * content: the session root — `<repo>/z1` when it is claimable, otherwise a
- * per-project directory under the user's data home — holds the saved chat
- * transcripts, and `.z1/` holds the todo list and spilled command output. A
+ * The session root is normally `<repo>/.z1/transcripts`. The task plan and
+ * spilled command output also live under `.z1/`. A
  * model that lists the workspace to "understand the project" reads them as
  * fixtures, counts them as files, or deletes them to tidy up.
  *
@@ -36,7 +34,7 @@ const shownPath = (path: string): string => {
 }
 
 /**
- * `z1/` when the root is inside the workspace, else the absolute path.
+ * A workspace-relative path when the root is inside it, else the absolute path.
  *
  * A `..` never reaches the prompt: `relative()` already answers with one when
  * the root is outside, and a path the model cannot mistake for a project
@@ -70,8 +68,8 @@ export function ownStateText(options: {
 
   const where =
     root === ''
-      ? '`.z1/` is z1’s own state in this project: the todo list and spilled command output. It is not project content.'
-      : `\`${root}\` is z1’s own state for this project: the saved chat transcripts. \`.z1/\` holds the todo list and spilled command output. Neither is project content.`
+      ? '`.z1/` is z1’s own state in this project: the task plan in `.z1/plan.json` and spilled command output. It is not project content.'
+      : `\`${root}\` is z1’s own state for this project: the saved chat transcripts. \`.z1/\` holds the task plan in \`.z1/plan.json\` and spilled command output. Neither is project content.`
 
   // The chat's own identity, so "what session is this?" is answered from the
   // prompt instead of a file read or a recited rule. No id: it is long, and
@@ -114,8 +112,8 @@ export function ownStateText(options: {
     describe,
     // `/sessions` is already named by the identity line; repeating it is noise.
     root === '' || identity !== undefined
-      ? '- The todo list is changed with `todo.write` when this turn has it, never by editing `.z1/todos.json`.'
-      : '- The todo list is changed with `todo.write` when this turn has it, never by editing `.z1/todos.json`. The user switches transcripts with `/sessions`.',
+      ? '- The plan is `.z1/plan.json`: read it with `plan.read`, change it with `plan.write`, `task.update` or `task.remove` when this turn has them, never by editing the file. A `.z1/todos.json` left by an older build was migrated into it and is never read again.'
+      : '- The plan is `.z1/plan.json`: read it with `plan.read`, change it with `plan.write`, `task.update` or `task.remove` when this turn has them, never by editing the file. A `.z1/todos.json` left by an older build was migrated into it and is never read again. The user switches transcripts with `/sessions`.',
     // A model that does not know the tool exists edits `.env` by hand, which is
     // the one file where a stray rewrite loses a secret nothing else holds.
     '- Project keys live in `.env` and are managed with `env.keys` (list, set, unset, check, scan); do not edit that file by hand.',

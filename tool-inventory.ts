@@ -47,7 +47,7 @@ const nameList = (records: readonly ToolRecord[], cap?: number): string => {
  * because `/tools on ghost` cannot make it callable.
  */
 const turnedOff = (snapshot: ToolSnapshot): readonly ToolRecord[] =>
-  snapshot.records.filter((record) => record.installed && record.state !== 'enabled')
+  snapshot.records.filter((record) => record.installed && record.schema !== undefined && record.state !== 'enabled')
 
 const offLine = (snapshot: ToolSnapshot): string | undefined => {
   const records = turnedOff(snapshot)
@@ -132,7 +132,8 @@ export function toolInventoryText(snapshot: ToolSnapshot): string {
     ].join('\n')
   }
 
-  if (snapshot.enabled.length === 0) {
+  const enabled = snapshot.enabled.filter((record) => record.schema !== undefined)
+  if (enabled.length === 0) {
     const none = [
       TOOL_INVENTORY_HEADING,
       '',
@@ -145,12 +146,13 @@ export function toolInventoryText(snapshot: ToolSnapshot): string {
     return none.join('\n')
   }
 
-  const names = nameList(snapshot.enabled)
-  const off = Math.max(0, snapshot.installedCount - snapshot.enabled.length)
+  const names = nameList(enabled)
+  const installedCount = enabled.length + turnedOff(snapshot).length
+  const off = installedCount - enabled.length
   const count =
     off > 0
-      ? `${String(snapshot.enabled.length)} of ${String(snapshot.installedCount)} installed; ${String(off)} turned off`
-      : `all ${String(snapshot.installedCount)} installed`
+      ? `${String(enabled.length)} of ${String(installedCount)} installed; ${String(off)} turned off`
+      : `all ${String(installedCount)} installed`
   const body = [
     TOOL_INVENTORY_HEADING,
     '',

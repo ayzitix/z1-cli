@@ -57,6 +57,10 @@ const VERBS: Readonly<Record<string, string>> = {
   'stack.search': 'Stack search',
   'github.issues': 'GitHub issues',
   'todo.read': 'Todo',
+  'plan.read': 'Plan',
+  'plan.write': 'Plan write',
+  'task.update': 'Task',
+  'task.remove': 'Task drop',
   subagent: 'Subagent',
   'process.start': 'Start',
   'process.run': 'Run',
@@ -161,6 +165,39 @@ const QUERY_KEYS = ['pattern', 'query', 'url', 'glob'] as const
 const COMMAND_KEYS = ['command', 'cmd'] as const
 
 /**
+ * Tools whose label is a sentence about one field, not "the first argument".
+ *
+ * The plan tools carry several identifying fields at once (`task.update` has an
+ * id *and* a status), and the generic preference would print whichever string
+ * the model happened to write first — so the same call would read two different
+ * ways on two turns. `task.update {id, status}` is `Task tests → in_progress`:
+ * the id names the task, the arrow says what changed. `plan.write` counts its
+ * tasks, because that is the size of the call.
+ *
+ * Returning `undefined` falls through to the generic rules, which is what makes
+ * `plan.read {}` read as the verb alone.
+ */
+const FIELDS: Readonly<Record<string, (record: Record<string, unknown>) => string | undefined>> = {
+  'task.update': (record) => {
+    const id = asText(record['id'])
+    if (id === undefined) return undefined
+    const status = asText(record['status'])
+    // No status: name the field that changed, so `task.update {id, note}` is
+    // not indistinguishable from a status change.
+    const changed =
+      status ?? ['title', 'note', 'owner', 'dependsOn'].find((key) => record[key] !== undefined)
+    return changed === undefined ? id : `${id} → ${changed}`
+  },
+  'task.remove': (record) => asText(record['id']),
+  'plan.write': (record) => {
+    const tasks = record['tasks']
+    if (Array.isArray(tasks)) return `+${String(tasks.length)} ${tasks.length === 1 ? 'task' : 'tasks'}`
+    if (record['reset'] === true) return 'reset'
+    return asText(record['goal'])
+  },
+}
+
+/**
  * The label for one call: the verb plus whatever identifies it.
  *
  * `undefined` when the call carries no argument worth a row - a tool with an
@@ -188,6 +225,10 @@ export const toolLabel = (name: string, args: unknown): string | undefined => {
     const text = asText(args)
     return text === undefined ? verb : `${verb} ${headText(text)}`
   }
+
+  // Tools with their own reading order answer before the generic preference.
+  const fields = FIELDS[name]?.(record)
+  if (fields !== undefined) return `${verb} ${headText(fields)}`
 
   // `move`/`edit`-style pairs read as a transition and are worth both ends.
   const from = asText(record['from'])

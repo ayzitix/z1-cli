@@ -6,9 +6,12 @@
  * same snapshot the console shows, disposes and closes.
  */
 
-import { createRuntime, loadRuntimeConfig, subagentToolSchema } from './sdk.ts'
+import { createRuntime, emptySkillSurface, loadRuntimeConfig, subagentToolSchema } from './sdk.ts'
 
 import { ToolState as ToolStore } from './tool-state.ts'
+import { listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
+import { windowToolSchemas } from './images.ts'
+import { rebootSchema } from './reboot.ts'
 
 const main = async (): Promise<void> => {
   const config = loadRuntimeConfig({ cwd: process.cwd(), env: process.env })
@@ -19,14 +22,18 @@ const main = async (): Promise<void> => {
     },
   }
   try {
-    const handle = await runtime.beginRun({ approval })
+    const handle = await runtime.beginRun({ approval, skills: emptySkillSurface() })
     try {
-      const store = new ToolStore(() => handle.services.tools.list(), [subagentToolSchema])
+      const store = new ToolStore(
+        () => handle.services.tools.list(),
+        [subagentToolSchema, ...windowToolSchemas, rebootSchema],
+        () => listWorkspaceSkills(config.cwd),
+      )
       const snapshot = await store.reload()
       for (const record of snapshot.records.filter((row) => row.installed)) {
         // `system` is a marker, not a state: such a tool can be turned off but
         // never deleted (the host recreates it on the next start).
-        const owned = record.system ? '\tsystem' : ''
+        const owned = record.skill ? `\t${SKILL_MARKER}` : record.system ? '\tsystem' : ''
         console.log(
           record.state === 'enabled'
             ? `${record.name}${owned}`

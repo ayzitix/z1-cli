@@ -14,6 +14,7 @@ z1-cli/
 ├── chat.ts          the CLI: composer, transcript, markdown renderer, commands
 ├── view.ts          pure `/view` formatter: families, groups, compact plate
 ├── view-prefs.ts    the global `/view` preference file
+├── plan-state.ts    pure `/plan` reader and renderer: no write path at all
 ├── tools.ts         `z1 tools` — list tools exposed by installed modules
 ├── tool-policy.ts   enabled / disabled / deleted overlay shared by both
 ├── README.md
@@ -98,6 +99,60 @@ A pipe works too:
 printf 'summarise this repo\n/exit\n' | z1
 ```
 
+## Images on Windows
+
+Copy an image or one image file, press **Ctrl+V** in the Z1 composer, then
+press Enter to send it with your prompt. You can also type `/paste` to attach
+an image from the clipboard. If Windows Terminal reserves Ctrl+V for its own
+paste action, use `/paste` or add this entry to its `keybindings` array to
+pass the key through to Z1:
+
+```json
+{ "keys": "ctrl+v", "id": null }
+```
+
+For a file on disk, use `z1 --once "Describe this image" --image photo.png`.
+Choose a vision-capable model to view attachments. Images are stored in the
+journal and attached to saved messages by digest.
+
+The agent can call `window.screenshot` without a title to find windows or
+with a title to capture a specific window. Ambiguous matches ask for a more
+specific title. Capture renders only the requested window, including when
+another window covers it. A minimized window is briefly restored without
+taking focus and minimized again after capture. When Windows Terminal is in the
+foreground, interactive Z1 also briefly minimizes its own terminal and restores
+it when the capture finishes. Applications that refuse capture report an error.
+The PNG is saved under `.z1/screenshots/` and returned to a vision model for
+inspection.
+
+## Skills
+
+Place `SKILL.md` in `skills/<name>/` or `.z1/skills/<name>/` in the repository
+or workspace.
+Use `~/.z1/skills/<name>/SKILL.md` for personal skills shared across projects.
+When names match, project skills take precedence over personal skills and
+`.z1/skills` takes precedence over plain `skills`. Within either project
+layout, the nearest workspace copy wins.
+
+`z1 tools` and `/tools` show each skill as `skill.<name>` with the `✦ skill` marker.
+Use `/tools off skill.<name>` to turn it off and `/tools on skill.<name>` to
+restore the default. The skill is a set of instructions Z1 supplies to the model.
+
+```markdown
+---
+name: reading-guide
+description: Instructions for reading project files
+requires-tools: [read]
+---
+
+Read the project index before exploring individual files.
+```
+
+Z1 automatically includes enabled personal and project skills on each turn.
+The optional `requires-tools` field tells Z1 which unavailable tools to
+flag to the model. Tool permissions still apply. The combined skill
+context is capped at 32 KiB.
+
 ## Tools from z2q
 
 `tool.create` builds a tool proposal; installing one is a person's step, and the
@@ -166,7 +221,7 @@ repo.
 | `Z1_TOOLS_FILE` | Tool enablement overlay. Default `$XDG_CONFIG_HOME/z1/tools.json` (usually `~/.config/z1/tools.json`). |
 | `Z1_VIEW` | `compact`, `medium` or `full`; overrides the preference file for this run. A bad value is an error. |
 | `Z1_VIEW_FILE` | Density preference file. Default `$XDG_CONFIG_HOME/z1/view.json` (usually `~/.config/z1/view.json`). |
-| `Z1_SESSIONS_DIR` | Override the session root. Default: the nearest repo’s `z1/`, else `~/.local/share/z1/projects/<name>-<hash>/z1`. |
+| `Z1_SESSIONS_DIR` | Override the session root. Default: `.z1/transcripts/` in the project. |
 | `NO_COLOR` | Disable all colour when set (any value). |
 | `Z1_TRAY=off` | Plain readline UI instead of the pinned tray; also used for pipes. |
 | `Z1_NO_WAIT=1` | `--once` does not wait for background subagents; prints their run ids and exits. Any other value (including unset) keeps the default: wait, report each child's status on stderr, then exit. |
@@ -259,10 +314,14 @@ repo.
 
 ## Sessions
 
+`/reboot` restarts the console and reopens its current saved session. In a
+terminal, the agent can request the same restart with `reboot`, provide its
+reason, and wait for your confirmation. A denied request leaves Z1 running.
+
 The transcript lives with the project:
 
 ```
-<project>/z1/
+<project>/.z1/transcripts/
   .gitignore          # "*" + "!.gitignore"
   .z1-sessions        # ownership marker
   latest.json
@@ -272,16 +331,12 @@ The transcript lives with the project:
   .trash/             # deleted sessions, never erased by /sessions delete
 ```
 
-`z1/` is added to `.git/info/exclude`, so sessions never dirty `git status`.
-If a repo already has a non-session `z1/` (the SDK source tree is the real
-example), the store falls back to
-`~/.local/share/z1/projects/<name>-<hash>/z1` instead of writing into it.
-`Z1_SESSIONS_DIR` overrides both. Messages are the source of truth; `runs.db`
-is linked through `meta.runs` but is never replayed to rebuild a chat. The
-system prompt's own-state section names the same root the store uses — the
-override when set, and the per-project data directory when the repo's `z1/`
-belongs to something else — because that is the path the model needs when it is
-asked where transcripts live.
+The transcript folder is added to `.git/info/exclude`. A marked legacy store
+can move from `z1/` to `.z1/transcripts/` when the session store opens. If the
+new location is occupied, Z1 preserves the old data. `Z1_SESSIONS_DIR` still
+overrides the default. If the default is unavailable, Z1 can use a project
+store under `~/.local/share/z1/projects/`. Messages are the source of truth,
+and `meta.runs` links them to `runs.db`.
 
 In a terminal, `/sessions` opens the same kind of arrow picker as `/tools`:
 `↑`/`↓` select, `Enter` switches, `r` renames, `d`/`Delete` deletes (after a
@@ -382,6 +437,7 @@ selecting the same session is still a no-op.
 /tools reset             clear every tool preference
 /tools refresh           re-read the installed module inventory
 /tools --all             include stale entries for tools no longer installed
+/plan [<n|id>]     the agent's task plan (read-only): bare prints it, <n> or <id> one task
 /sessions          arrow picker: ↑↓ select, Enter switch, r rename, d delete, Esc close
 /sessions --all    include archived sessions
 /sessions new [name]     create and switch to a new session
@@ -412,6 +468,7 @@ tests/clear-wipe.sh
 tests/sigterm-restore.sh
 tests/view-density.sh
 tests/view-picker.sh
+tests/plan-command.sh
 ```
 
 `view.test.mts` is the pure formatter matrix: mode parsing, every family, the
@@ -425,7 +482,22 @@ calls so medium must fold them into `reads · 3`; it also covers a failed read
 and replay under each mode. `view-picker.sh` drives the interactive picker:
 `↓`+`Enter` persists `full`, `Esc` leaves the file untouched, `1` selects
 `compact`, `f` selects `full`, and a pipe / `Z1_TRAY=off` print the numbered
-list.
+list. `plan-state.test.mts` covers the console's half of the task plan: a
+workspace with no `.z1/plan.json` renders as one line, a corrupt one prints
+exactly one error line and throws in neither case, the rows are ordered
+`in_progress`, unblocked `pending`, blocked `pending`, `blocked`, `done`,
+`cancelled`, an exact id wins over a row number, and the post-turn row reads
+`plan · 3/5 · ▸ tests`. It also pins the two rules a hand-written formatter gets
+wrong: every rendered line — the counts header (90-94 cells), the notices, the
+one-task header and the post-turn row — is fitted to 40, 80 and 200 cells, and a
+dependency id carrying an ESC reaches the terminal escaped. A row number printed
+at an older revision is refused rather than opening a different task, a
+`schemaVersion` of the wrong type is named as such instead of as absent, and the
+262144-byte cap is checked on the stat, before the file is read. `plan-command.sh`
+drives `/plan` on a fixture workspace
+through a pty and asserts the header, the first row and the prompt coming
+back. The console only ever reads the plan: `plan-state.ts` has no write path,
+so the next `task.update` can never be overwritten by a console edit.
 
 `pipe-smoke.sh` pipes `/tools` and `/exit` through the console with a temp
 database and tool overlay and fails on a non-zero exit, any ESC byte, or a

@@ -190,6 +190,12 @@ export const durationLabel = (ms: number): string => (ms < 1000 ? `${String(Math
  * Writes are deliberately absent: a collapsed `write` hides which file changed,
  * which is the one fact medium exists to preserve. `web.status` is a health
  * probe, and `process.*` carries a task id, so neither is a search.
+ *
+ * The plan tools are absent for a different reason: `plan.write` and
+ * `task.update` are decisions, not lookups. `⬢ Task write-plan-tools →
+ * in_progress` is the sentence that tells the user the agent changed its mind
+ * about the work, and folding two of them into `⬢ Plan · 2 · ✓` would delete
+ * exactly the information the row exists to carry.
  */
 const FAMILIES: Readonly<Record<string, string>> = {
   read: 'reads',
@@ -205,7 +211,6 @@ const FAMILIES: Readonly<Record<string, string>> = {
   'git.status': 'git',
   'git.diff': 'git',
   'git.log': 'git',
-  'todo.read': 'todos',
 }
 
 /** The family a tool belongs to, or `undefined` when it is never grouped. */
@@ -283,12 +288,11 @@ const GROUP_NOUNS: Readonly<Record<string, string>> = {
   scans: 'paths',
   searches: 'lookups',
   git: 'calls',
-  todos: 'calls',
 }
 
 const groupLabel = (family: string, count: number, ctx: ViewContext, mark = '⬢'): string => {
   const { theme } = ctx
-  const verb = family === 'reads' ? 'Read' : family === 'scans' ? 'Scanned' : family === 'searches' ? 'Searched' : family === 'git' ? 'Git' : 'Todo'
+  const verb = family === 'reads' ? 'Read' : family === 'scans' ? 'Scanned' : family === 'searches' ? 'Searched' : family === 'git' ? 'Git' : 'Tool'
   const noun = GROUP_NOUNS[family] ?? 'calls'
   return `${mark === '⬢' ? theme.bold(mark) : theme.dim(mark)} ${theme.cyan(`${verb} ${String(count)} ${noun}`)}`
 }

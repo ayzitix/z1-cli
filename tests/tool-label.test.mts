@@ -78,6 +78,41 @@ assert.equal(callLine('read', '{}'), 'Read')
   assert.ok(!line.includes('{'), 'never a JSON brace')
 }
 
+// --------------------------- the plan tools
+
+// Four tools that carry more than one identifying field. The label has to pick
+// the one that says what happened, or the same call reads two ways on two
+// turns: `task.update` is the task and the status, not whichever string the
+// model wrote first.
+assert.equal(callLine('task.update', { id: 'tests', status: 'in_progress' }), 'Task tests → in_progress')
+assert.equal(callLine('task.update', { id: 'tests', status: 'done' }), 'Task tests → done')
+assert.equal(callLine('task.update', '{"id":"tests","status":"in_progress"}'), 'Task tests → in_progress', 'the JSON string form works too')
+// No status: name the field that changed, so a note edit is not a status change.
+assert.equal(callLine('task.update', { id: 'tests', note: 'tests/plan.test.js' }), 'Task tests → note')
+assert.equal(callLine('task.update', { id: 'tests', dependsOn: ['write-plan-tools'] }), 'Task tests → dependsOn')
+assert.equal(callLine('task.update', { id: 'tests' }), 'Task tests', 'an id alone is enough')
+
+// `plan.write` counts what it appends; a goal-only call names the goal.
+assert.equal(callLine('plan.write', { tasks: [{ title: 'a' }, { title: 'b' }] }), 'Plan write +2 tasks')
+assert.equal(callLine('plan.write', { tasks: [{ title: 'a' }] }), 'Plan write +1 task')
+assert.equal(callLine('plan.write', { goal: 'Ship item 1' }), 'Plan write Ship item 1')
+assert.equal(callLine('plan.write', { reset: true }), 'Plan write reset')
+assert.equal(callLine('plan.write', {}), 'Plan write', 'the verb alone when there is nothing to name')
+
+assert.equal(callLine('plan.read', {}), 'Plan')
+assert.equal(callLine('plan.read', undefined), 'Plan')
+assert.equal(callLine('task.remove', { id: 'live-run' }), 'Task drop live-run')
+
+// The verb table is the whole translation: a plan row never shows JSON syntax.
+for (const [name, args] of [
+  ['task.update', { id: 'tests', status: 'in_progress' }],
+  ['plan.write', { tasks: [{ title: 'a' }] }],
+] as const) {
+  const line = callLine(name, args)
+  assert.ok(!line.includes('{"'), `${name}: no JSON object in the row`)
+  assert.ok(!line.includes('":'), `${name}: no JSON key syntax in the row`)
+}
+
 // --------------------------- truncation
 
 // A long value is cut with an ellipsis, and the ellipsis is the last char.
