@@ -7,13 +7,15 @@
  * 1. a call is a verb and its target (`Read package.json`), never argument JSON;
  * 2. a result says what came back (`Read 7 lines`), not how long it took;
  * 3. a failure names the code and the sentence, not the absolute path;
- * 4. the user's own words carry `❯` and a band that follows the terminal width.
+ * 4. the user's words start the turn frame and follow the terminal width.
  */
 
 import assert from 'node:assert/strict'
+import { terminalMath, textColor } from '../rich-text.ts'
+import { cursorPosition, layoutRows } from '../chat-canvas.ts'
 import { shortError } from '../view.ts'
 import { callLine, resultSummary } from '../tool-label.ts'
-import { changedTerminalRows, layoutTranscriptLine, userTranscriptLines, wrapTranscriptText } from '../transcript.ts'
+import { changedTerminalRows, layoutTranscriptLine, plainTranscriptLine, userTranscriptLines, wrapTranscriptText } from '../transcript.ts'
 import { displayCells, stripAnsi } from '../width.ts'
 
 // --------------------------- failures
@@ -62,18 +64,47 @@ assert.equal(shortError('  exit   1  '), 'exit 1', 'runs of whitespace collapse'
 
 {
   const lines = userTranscriptLines('Перевір 日本語\r\nAnother row')
-  assert.deepEqual(lines.map((line) => line.user), ['❯ Перевір 日本語', '  Another row'])
+  assert.deepEqual(lines.map(plainTranscriptLine), ['❯ Перевір 日本語', '  Another row'])
   for (const width of [6, 28, 110]) {
     const rows = lines.flatMap((line) => layoutTranscriptLine(line, width, true))
-    assert.ok(rows.every((row) => row.startsWith('\x1b[48;5;237m') && row.endsWith('\x1b[0m')))
+    assert.ok(rows.every((row) => row.startsWith('\x1b[48;5;237;97m') && row.endsWith('\x1b[0m')))
     assert.ok(rows.every((row) => displayCells(row) === width))
-    assert.match(stripAnsi(rows[0]!), /^❯ /)
+    assert.ok(stripAnsi(rows[0]!).startsWith(width === 6 ? '⬡ ' : '┌─ ⬡ '))
+    assert.match(rows[0]!, /\x1b\[38;2;163;230;53m⬡\x1b\[97m/)
+    if (width > 6) assert.match(rows[0]!, /\x1b\[97m┌─ /)
     if (width === 6) assert.ok(rows.length > 2)
     else assert.equal(rows.length, 2)
   }
-  assert.deepEqual(layoutTranscriptLine(lines[0]!, 110, false), ['❯ Перевір 日本語'])
+  assert.deepEqual(layoutTranscriptLine(lines[0]!, 110, false), ['┌─ ⬡ Перевір 日本語'])
+  assert.deepEqual(layoutTranscriptLine(lines[1]!, 12, false), ['│ Another ', '│ row'])
+  assert.deepEqual(layoutTranscriptLine(userTranscriptLines('/view', false)[0]!, 20, false), ['❯ /view'])
   assert.deepEqual(wrapTranscriptText('1234\t世界\x08\rnext', 7), ['1234   ', '世界nex', 't'])
-  assert.deepEqual(wrapTranscriptText('\x1b[36mlong row\x1b[0m', 4), ['\x1b[36mlong', '\x1b[36m row\x1b[0m'])
+  assert.deepEqual(wrapTranscriptText('\x1b[36mlong row\x1b[0m', 4), ['\x1b[36mlong', '\x1b[36mrow\x1b[0m'])
+  const draft = layoutRows('один друг далі', 4)
+  assert.deepEqual(draft.map(row => row.text), ['один', 'друг', 'далі'])
+  assert.deepEqual(cursorPosition(draft, 5), { row: 1, col: 0 })
+}
+
+{
+  const rows = layoutTranscriptLine({ turn: 'body', text: 'Перевір 日本語' }, 13, true)
+  assert.deepEqual(rows.map(stripAnsi), ['│ Перевір ', '│ 日本語'])
+  assert.ok(rows.every((row) => row.startsWith('\x1b[97m│ ')))
+  assert.deepEqual(layoutTranscriptLine({ turn: 'body', text: '  code' }, 20, false), ['│   code'])
+  const tool = layoutTranscriptLine({ turn: 'tool', text: '\x1b[1m⬢\x1b[0m Read guide.md' }, 35, true)
+  assert.deepEqual(tool.map(stripAnsi), ['⬢ Read guide.md'])
+  assert.match(tool[0]!, /^\x1b\[97m⬢/)
+  const coloredTool = (ordinal: number, color = true): string =>
+    layoutTranscriptLine({ turn: 'tool', text: '⬢ Read guide.md', ordinal }, 35, color)[0]!
+  assert.equal(new Set(Array.from({ length: 20 }, (_, index) => coloredTool(index + 1))).size, 20)
+  assert.equal(coloredTool(40), coloredTool(20))
+  assert.equal(coloredTool(41), coloredTool(1))
+  assert.match(coloredTool(1), /^\x1b\[38;2;40;118;217m⬢\x1b\[97m Read guide\.md$/)
+  assert.equal(coloredTool(41, false), '⬢ Read guide.md')
+  assert.deepEqual(layoutTranscriptLine({ turn: 'tool', text: '⬡ Read notes' }, 8, false), ['⬡ Read ', '│ notes'])
+  assert.deepEqual(layoutTranscriptLine({ turn: 'body', text: '⬢ A quote' }, 20, false), ['│ ⬢ A quote'])
+  const ending = layoutTranscriptLine({ turn: 'end', text: 'done · 1s' }, 20, true)
+  assert.deepEqual(ending.map(stripAnsi), ['└─ ⬡ done · 1s'])
+  assert.match(ending[0]!, /^\x1b\[97m└─ \x1b\[38;2;163;230;53m⬡\x1b\[97m /)
 }
 
 {
@@ -102,3 +133,9 @@ assert.equal(shortError('  exit   1  '), 'exit 1', 'runs of whitespace collapse'
 }
 
 console.log('PASS: cli-look (short failures, human call rows, result summaries)')
+
+assert.equal(terminalMath(String.raw`\frac{\alpha_1}{\sqrt{x^2}}`), '(α₁)/(√(x²))')
+assert.equal(terminalMath(String.raw`\int_{0}^{\infty} e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}`), '∫₀^(∞) e^(-x²) dx = (√(π))/(2)')
+assert.equal(terminalMath(String.raw`\begin{matrix}x^2\end{matrix}`), String.raw`\begin{matrix}x^2\end{matrix}`)
+assert.equal(textColor('#123abc'), '38;2;18;58;188')
+assert.equal(textColor('constructor'), undefined)

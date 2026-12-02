@@ -36,6 +36,7 @@ export interface ViewContext {
   /** False in a pipe or with `Z1_TRAY=off`: no plate, no escapes. */
   tty: boolean
   theme: ViewTheme
+  colorSubagentName?: (name: string) => string
 }
 
 export type ViewEvent =
@@ -66,7 +67,7 @@ export type ViewEvent =
   | { type: 'run.failed'; error: string }
 
 export type ViewAction =
-  | { type: 'line'; text: string }
+  | { type: 'line'; text: string; completion?: string; toolName?: string }
   | { type: 'activity'; text: string | undefined }
 
 export interface ViewCall {
@@ -108,7 +109,8 @@ export interface ViewState {
 const MAX_ARGS = 120
 
 /** Compact, single-line JSON of a tool argument payload, truncated to fit a row. */
-export const compactArgs = (value: unknown): string => {
+export const compactArgs = (value: unknown, name?: string): string => {
+  if (name === 'subagent') return JSON.stringify({ description: toolTarget(name, value) })
   let raw: string
   if (value === undefined || value === null) raw = '{}'
   else if (typeof value === 'string') raw = value
@@ -272,8 +274,17 @@ const hintTail = (hint: string | undefined, ctx: ViewContext): string =>
  * was `⬢ read → package.json` - an id in lowercase with an arrow, which read
  * as machine output rather than as a sentence.
  */
+export const subagentLabel = (name: string): string => `Agent : ${name}`
+
 const callLabel = (name: string, summary: string | undefined, theme: ViewTheme): string =>
-  `${theme.bold('⬢')} ${theme.cyan(toolVerb(name))}${summary === undefined ? '' : ` ${summary}`}`
+  name === 'subagent'
+    ? `${theme.bold('⬢')} ${summary === undefined ? theme.cyan(toolVerb(name)) : subagentLabel(summary)}`
+    : `${theme.bold('⬢')} ${theme.cyan(toolVerb(name))}${summary === undefined ? '' : ` ${summary}`}`
+
+const displayToolSummary = (name: string, args: string, ctx: ViewContext): string | undefined => {
+  const summary = toolSummary(name, args)
+  return name === 'subagent' && summary !== undefined ? (ctx.colorSubagentName?.(summary) ?? summary) : summary
+}
 
 /**
  * What a folded group of calls did, in words: `Read 3 files`, `Scanned 2
@@ -412,15 +423,15 @@ const flushGroup = (
   const group = state.group
   if (group === undefined) return []
   state.group = undefined
-  if (status !== undefined) return [{ type: 'line', text: interruptedLine(group, status, ctx) }]
+  const toolName = group.names[0] ?? 'tool'
+  if (status !== undefined) return [{ type: 'line', text: interruptedLine(group, status, ctx), toolName }]
+  const actions: ViewAction[] = [{ type: 'line', text: groupLine(group, ctx), toolName }]
   if (group.failures > 0) {
-    const actions: ViewAction[] = [{ type: 'line', text: groupLine(group, ctx) }]
     if (group.failureName !== undefined && group.failureError !== undefined) {
       actions.push({ type: 'line', text: failureDetail(group.failureName, group.failureError, ctx) })
     }
-    return actions
   }
-  return [{ type: 'line', text: groupLine(group, ctx) }]
+  return actions
 }
 
 export const createViewState = (mode: ViewMode, startedAt: number): ViewState => ({
@@ -437,7 +448,7 @@ export const createViewState = (mode: ViewMode, startedAt: number): ViewState =>
 const startEvent = (state: ViewState, event: Extract<ViewEvent, { type: 'tool.start' }>, ctx: ViewContext): ViewAction[] => {
   state.toolCount += 1
   const family = familyOf(event.name)
-  const summary = toolSummary(event.name, event.args)
+  const summary = displayToolSummary(event.name, event.args, ctx)
   state.calls.set(event.path, { name: event.name, args: event.args, summary, family })
   if (state.mode === 'full') {
     // `Read package.json`, not `read({"path":"package.json"})`: the transcript
@@ -446,7 +457,10 @@ const startEvent = (state: ViewState, event: Extract<ViewEvent, { type: 'tool.st
     return [
       {
         type: 'line',
-        text: `${ctx.theme.bold('⬢')} ${ctx.theme.cyan(callLine(event.name, event.args))}`,
+        text: event.name === 'subagent'
+          ? callLabel(event.name, summary, ctx.theme)
+          : `${ctx.theme.bold('⬢')} ${ctx.theme.cyan(callLine(event.name, event.args))}`,
+        toolName: event.name,
       },
     ]
   }
@@ -529,8 +543,9 @@ const endEvent = (state: ViewState, event: Extract<ViewEvent, { type: 'tool.end'
       return [
         {
           type: 'line',
+          toolName: name,
           text: clipLine(
-            `  ${theme.dim('⎿')}  ${theme.cyan(`started ${name}${event.hint === undefined ? '' : ` · ${event.hint}`}`)}`,
+            `  ${theme.dim('⎿')}  ${theme.cyan('started')} ${name === 'subagent' && summary !== undefined ? subagentLabel(summary) : theme.cyan(name)}${event.hint === undefined ? '' : ` · ${event.hint}`}`,
             ctx,
           ),
         },
@@ -555,7 +570,7 @@ const endEvent = (state: ViewState, event: Extract<ViewEvent, { type: 'tool.end'
   // It never joins a group (groups are counts of finished calls) and it prints
   // its `/agents` tail on that one row.
   if (event.started === true) {
-    return [{ type: 'line', text: singleStarted(name, summary, event.durationMs, ctx, event.hint) }]
+    return [{ type: 'line', text: singleStarted(name, summary, event.durationMs, ctx, event.hint), toolName: name }]
   }
   // Medium.
   if (family !== undefined && state.group !== undefined && state.group.family === family) {
@@ -579,11 +594,11 @@ const endEvent = (state: ViewState, event: Extract<ViewEvent, { type: 'tool.end'
   // The detail is what came back (`7 lines`), not how long it took.
   if (event.ok) {
     const detail = resultSummary(name, event.result, { verb: false })
-    return [{ type: 'line', text: singleOk(name, summary, detail, ctx, event.hint) }]
+    return [{ type: 'line', text: singleOk(name, summary, detail, ctx, event.hint), toolName: name }]
   }
   state.shown.add(error)
   return [
-    { type: 'line', text: singleFail(name, summary, undefined, ctx, event.hint) },
+    { type: 'line', text: singleFail(name, summary, undefined, ctx, event.hint), toolName: name },
     { type: 'line', text: failureDetail(name, error, ctx) },
   ]
 }
@@ -619,11 +634,6 @@ export const viewEvent = (state: ViewState, event: ViewEvent, ctx: ViewContext):
  * The first committed row of an assistant block. It closes a medium group only
  * when no call is still pending; the graph guarantees results arrive before the
  * next block's text, so a pending call here means the turn was cut off.
- *
- * It also sets `state.assistantStarted`, which `chat.ts` reads to decide whether
- * a blank line belongs above the block. One blank line between blocks and none
- * within one is the strongest structural cue a transcript has: without it a
- * tool row and the prose that follows read as the same paragraph.
  */
 export const viewTextStart = (state: ViewState, ctx: ViewContext): readonly ViewAction[] => {
   state.assistantStarted = true
@@ -659,6 +669,7 @@ export const viewActivity = (state: ViewState, ctx: ViewContext): string | undef
     }
     for (const call of state.calls.values()) {
       if (call.family === undefined) {
+        if (call.name === 'subagent' && call.summary !== undefined) return `${subagentLabel(call.summary)} · ${elapsed}`
         return `${call.name}${call.summary === undefined ? '' : ` → ${call.summary}`} · ${elapsed}`
       }
     }
@@ -689,9 +700,11 @@ export const viewSettle = (state: ViewState, status: string, ctx: ViewContext): 
       if (call.family !== undefined) continue
       actions.push({
         type: 'line',
+        toolName: call.name,
         text: clipLine(
-          `${ctx.theme.dim('⬡')} ${ctx.theme.dim(call.name)}${
-            call.summary === undefined ? '' : ` ${ctx.theme.dim('→')} ${ctx.theme.dim(call.summary)}`
+          `${ctx.theme.dim('⬡')} ${call.name === 'subagent' && call.summary !== undefined
+            ? subagentLabel(call.summary) : ctx.theme.dim(call.name)}${
+            call.summary === undefined || call.name === 'subagent' ? '' : ` ${ctx.theme.dim('→')} ${ctx.theme.dim(call.summary)}`
           } ${ctx.theme.dim(`· ${status}`)}`,
           ctx,
         ),
@@ -701,14 +714,17 @@ export const viewSettle = (state: ViewState, status: string, ctx: ViewContext): 
   state.calls.clear()
   const elapsed = elapsedLabel(Math.max(0, ctx.now - state.startedAt))
   if (status === 'completed') {
-    actions.push({ type: 'line', text: ctx.theme.green(`⬢ done · ${elapsed}`) })
+    const completion = `done · ${elapsed}`
+    actions.push({ type: 'line', text: ctx.theme.green(`⬢ ${completion}`), completion })
     return actions
   }
   if (status === 'cancelled') {
-    actions.push({ type: 'line', text: ctx.theme.dim(`⬡ cancelled · ${elapsed}`) })
+    const completion = `cancelled · ${elapsed}`
+    actions.push({ type: 'line', text: ctx.theme.dim(`⬡ ${completion}`), completion })
     return actions
   }
-  actions.push({ type: 'line', text: ctx.theme.red(`⬢ failed · ${elapsed}`) })
+  const completion = `failed · ${elapsed}`
+  actions.push({ type: 'line', text: ctx.theme.red(`⬢ ${completion}`), completion })
   const message = state.runError
   if (message !== undefined && message.length > 0) {
     if (!state.shown.has(message)) {
@@ -827,27 +843,25 @@ export const parseViewChoice = (raw: string): ViewMode | undefined => {
 export const groupStoredCalls = (
   calls: readonly { name: string; args: string }[],
   ctx: ViewContext,
-): readonly string[] => {
-  const lines: string[] = []
+): readonly { text: string; toolName: string }[] => {
+  const lines: { text: string; toolName: string }[] = []
   let group: { family: string; count: number; names: string[]; summaries: (string | undefined)[] } | undefined
   const flush = (): void => {
     if (group === undefined) return
     const current = group
     group = undefined
-    if (current.count === 1) {
-      lines.push(clipLine(callLabel(current.names[0] ?? 'tool', current.summaries[0], ctx.theme), ctx))
-      return
-    }
-    lines.push(
-      clipLine(groupLabel(current.family, current.count, ctx), ctx),
-    )
+    const toolName = current.names[0] ?? 'tool'
+    const label = current.count === 1
+      ? callLabel(toolName, current.summaries[0], ctx.theme)
+      : groupLabel(current.family, current.count, ctx)
+    lines.push({ text: clipLine(label, ctx), toolName })
   }
   for (const call of calls) {
     const family = familyOf(call.name)
-    const summary = toolSummary(call.name, call.args)
+    const summary = displayToolSummary(call.name, call.args, ctx)
     if (family === undefined) {
       flush()
-      lines.push(clipLine(callLabel(call.name, summary, ctx.theme), ctx))
+      lines.push({ text: clipLine(callLabel(call.name, summary, ctx.theme), ctx), toolName: call.name })
       continue
     }
     if (group !== undefined && group.family === family) {

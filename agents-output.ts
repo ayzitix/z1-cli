@@ -21,19 +21,20 @@
  * - **full** - the model's own block, byte for byte. Nothing is hidden: this is
  *   the mode that exists to show what was actually sent.
  *
- * The child's text is still untrusted in all three: `neutraliseChildText` runs
- * before anything is printed, so a child cannot forge a row of ours.
+ * Compact and medium identify their own rows with a header or a gutter.
+ * Full retains the model-facing block and its separators.
  */
 
 import {
   MAX_SUBAGENT_OUTPUT_TEXT,
-  neutraliseChildText,
+  childDisplayText,
   shortRunId,
   truncateOutput,
   type AgentEntry,
 } from './agents.ts'
 import { outcomeLabel } from './agents-view.ts'
 import { clip, displayCells } from './width.ts'
+import { wrapTranscriptText } from './transcript.ts'
 import type { ViewMode, ViewTheme } from './view.ts'
 
 /**
@@ -123,7 +124,7 @@ const compactLines = (
     return [clip(`${head} ${emptyAnswer(entry, theme)} ${tailText}`, width)]
   }
   const first = answer.split('\n').find((line) => line.trim().length > 0)?.trim() ?? ''
-  const shown = truncateOutput(neutraliseChildText(first), room())
+  const shown = truncateOutput(childDisplayText(first), room())
   const suffix = more > 0 ? ` ${theme.dim(`+${String(more)}`)}` : ''
   return [clip(`${head} ${theme.dim('→')} ${shown}${suffix} ${tailText}`, width)]
 }
@@ -140,13 +141,18 @@ const mediumLines = (
   elapsedMs: number,
   columns: number,
   theme: ViewTheme,
+  renderMarkdown: (text: string, width: number) => readonly string[],
 ): readonly string[] => {
-  const width = Math.max(20, columns - 1)
+  const width = Math.max(6, columns - 1)
   const head = clip(`${headline(entry, elapsedMs, theme)} ${tail(entry, theme)}`, width)
   const answer = answerOf(entry)
   if (answer === undefined) return [clip(`${head} ${emptyAnswer(entry, theme)}`, width)]
-  const kept = truncateOutput(neutraliseChildText(answer), MAX_SUBAGENT_OUTPUT_TEXT)
-  const lines = kept.split('\n').flatMap((line) => (line.length === 0 ? [] : [clip(`  ${theme.dim('│')} ${line}`, width)]))
+  const kept = truncateOutput(childDisplayText(answer), MAX_SUBAGENT_OUTPUT_TEXT)
+  const prefix = `  ${theme.dim('│')} `
+  const bodyWidth = width - displayCells(prefix)
+  const lines = renderMarkdown(kept, bodyWidth).flatMap(line =>
+    wrapTranscriptText(line, bodyWidth).map(row => prefix + row),
+  )
   return [head, ...lines]
 }
 
@@ -163,10 +169,11 @@ export const deliveredLines = (input: {
   readonly columns: number
   readonly theme: ViewTheme
   readonly block: string
+  readonly renderMarkdown?: (text: string, width: number) => readonly string[]
 }): readonly string[] => {
   const { entry, elapsedMs, mode, columns, theme, block } = input
   const dim = block.split('\n').map((line) => theme.dim(line))
   if (mode === 'full') return dim
   if (mode === 'compact') return compactLines(entry, elapsedMs, columns, theme)
-  return mediumLines(entry, elapsedMs, columns, theme)
+  return mediumLines(entry, elapsedMs, columns, theme, input.renderMarkdown ?? (text => text.split('\n')))
 }

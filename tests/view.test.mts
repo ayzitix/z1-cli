@@ -174,6 +174,7 @@ assert.equal(compactArgs('  a \n b  '), 'a b')
 assert.equal(compactArgs(undefined), '{}')
 assert.equal(compactArgs('x'.repeat(200)).length, 120, 'compactArgs caps at 120 characters')
 assert.equal(compactArgs('x'.repeat(200)).endsWith('…'), true)
+assert.equal(compactArgs({ prompt: 'x'.repeat(300), description: 'Погода в Луцьку' }, 'subagent'), '{"description":"Погода в Луцьку"}')
 assert.equal(errorText('boom'), 'boom')
 assert.equal(errorText({ error: 'ENOENT' }), 'ENOENT')
 assert.equal(errorText({ code: 1 }), '{"code":1}')
@@ -267,7 +268,11 @@ assert.equal(resultLine({ ok: true }), undefined)
 // block pins that the v1 ✓/✗ rows are unchanged.
 {
   const s = state('full')
-  start(s, 'subagent', 'p1', '{"description":"scan tests"}')
+  const args = compactArgs({ prompt: 'x'.repeat(300), description: 'scan tests' }, 'subagent')
+  assert.deepEqual(lines(viewEvent(s, { type: 'tool.start', path: 'p1', name: 'subagent', args }, {
+    ...ctx(),
+    colorSubagentName: name => `[accent]${name}[/accent]`,
+  })), ['⬢ Agent : [accent]scan tests[/accent]'])
   assert.deepEqual(
     lines(
       end(s, 'p1', {
@@ -310,7 +315,7 @@ assert.equal(resultLine({ ok: true }), undefined)
         durationMs: 40,
       }),
     ),
-    ['⬢ Subagent scan tests · started 40ms · agents run_x'],
+    ['⬢ Agent : scan tests · started 40ms · agents run_x'],
     'medium: a launch reads `started` with the /agents hint, not ✓',
   )
   // `wait: true` keeps the v1 row - and its summary is the delegation's own
@@ -319,7 +324,7 @@ assert.equal(resultLine({ ok: true }), undefined)
   start(w, 'subagent', 'p1', '{"description":"scan tests"}')
   assert.deepEqual(
     lines(end(w, 'p1', { result: { status: 'completed', runId: 'run_x' }, durationMs: 120 })),
-    ['⬢ Subagent scan tests · ✓'],
+    ['⬢ Agent : scan tests · ✓'],
     'medium: a `wait: true` child is a normal ✓ row named by its description',
   )
 }
@@ -336,7 +341,7 @@ assert.equal(resultLine({ ok: true }), undefined)
         durationMs: 40,
       }),
     ),
-    ['  ⎿  started subagent · agents run_x'],
+    ['  ⎿  started Agent : scan tests · agents run_x'],
     'compact: a launch breaks through as `started` and says where to look',
   )
   // A launch is a normal result (`isError: false`), so `ok` is true and the
@@ -616,9 +621,9 @@ assert.equal(viewStatus('compact', plain), 'view · compact · compact | medium 
     { name: 'read', args: '{"path":"b.ts"}' },
     { name: 'stat', args: '{"path":"c.ts"}' },
   ]
-  assert.deepEqual(groupStoredCalls(calls, ctx()), ['⬢ Read 3 files'], 'a stored group makes no result claim')
+  assert.deepEqual(groupStoredCalls(calls, ctx()), [{ text: '⬢ Read 3 files', toolName: 'read' }], 'a stored group uses the first tool and makes no result claim')
 }
-assert.deepEqual(groupStoredCalls([{ name: 'read', args: '{"path":"src/a.ts"}' }], ctx()), ['⬢ Read src/a.ts'])
+assert.deepEqual(groupStoredCalls([{ name: 'read', args: '{"path":"src/a.ts"}' }], ctx()), [{ text: '⬢ Read src/a.ts', toolName: 'read' }])
 assert.deepEqual(
   groupStoredCalls(
     [
@@ -628,7 +633,11 @@ assert.deepEqual(
     ],
     ctx(),
   ),
-  ['⬢ Read a.ts', '⬢ Write c.ts', '⬢ Read b.ts'],
+  [
+    { text: '⬢ Read a.ts', toolName: 'read' },
+    { text: '⬢ Write c.ts', toolName: 'write' },
+    { text: '⬢ Read b.ts', toolName: 'read' },
+  ],
   'a write is never grouped in replay either',
 )
 assert.deepEqual(
@@ -642,7 +651,11 @@ assert.deepEqual(
     ],
     ctx(),
   ),
-  ['⬢ Read 2 files', '⬢ Write c.ts', '⬢ Read 2 files'],
+  [
+    { text: '⬢ Read 2 files', toolName: 'read' },
+    { text: '⬢ Write c.ts', toolName: 'write' },
+    { text: '⬢ Read 2 files', toolName: 'read' },
+  ],
 )
 
 // ------------------------------------------------------------- view picker

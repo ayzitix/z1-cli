@@ -136,6 +136,10 @@ const CHILD_LINE_SENTINEL = '\u2063'
 const CHILD_LINE_BREAK = /\r\n|[\r\n\v\f\u0085\u2028\u2029]/g
 const RESERVED_ROW = /^\s*(status|runId|detail|output|delivered|subagent)\s*:|^\s*(Subagent output|<\/?result>)/i
 
+/** The transcript prefixes report rows itself, so model-only separators can be dropped. */
+export const childDisplayText = (text: string): string =>
+  text.replace(CHILD_LINE_BREAK, '\n').replaceAll(CHILD_LINE_SENTINEL, '')
+
 /** Keep child text readable but unable to forge this block's structure. */
 export const neutraliseChildText = (text: string): string =>
   text

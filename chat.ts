@@ -66,12 +66,16 @@ import {
   projectContextText,
 } from './project-context.ts'
 import { probableSessionRoot } from './session-root.ts'
-import { languageHintText } from './language.ts'
+import { detectLanguage, languageHintText } from './language.ts'
+import { mathScript, terminalMath, textColor } from './rich-text.ts'
 import { ensureWebSearch, stopWebSearch, webSearchStatus } from './web-service.ts'
 import type { WebStatus } from './web-service.ts'
 import { restArguments, splitCommandAndPrompt, splitUnknownCommand } from './input.ts'
 import { clip, displayCells, fit, stripAnsi } from './width.ts'
-import { changedTerminalRows, layoutTranscriptLine, userTranscriptLines, wrapTranscriptText, type TranscriptLine } from './transcript.ts'
+import {
+  changedTerminalRows, chatMark, layoutTranscriptLine, plainTranscriptLine, toolMark, turnTextColumns,
+  userTranscriptLines, wrapTranscriptText, type TranscriptLine,
+} from './transcript.ts'
 import {
   composerRowWithCursor,
   composerTextWidth,
@@ -96,8 +100,7 @@ import {
   afterTurnSignal,
   settleSignal,
 } from './auto-delivery.ts'
-import { AgentRegistry, childStatusRow, deliveredBlock, entryElapsed, runningLabel, shortRunId } from './agents.ts'
-import { deliveredLines } from './agents-output.ts'
+import { AgentRegistry, childStatusRow, deliveredBlock, entryElapsed, runningLabel, shortRunId, SUBAGENT_OUTPUT_PREAMBLE } from './agents.ts'
 import type { AgentEntry } from './agents.ts'
 import {
   agentListLines,
@@ -116,7 +119,7 @@ import type { OncePolicy } from './once-policy.ts'
 import { stopAgent } from './agents-command.ts'
 import { stopChildrenOnExit } from './exit-policy.ts'
 import { reapOrphanedRuns } from './reaper.ts'
-import { callLine } from './tool-label.ts'
+import { callLine, toolTarget } from './tool-label.ts'
 import {
   compactArgs,
   createViewState,
@@ -125,6 +128,7 @@ import {
   parseViewChoice,
   parseViewMode,
   resultSize,
+  subagentLabel,
   viewActivity,
   viewEvent,
   viewListLines,
@@ -195,14 +199,16 @@ const useComposer = Boolean(stdin.isTTY) && Boolean(stdout.isTTY) && process.env
 const pinnedMode = useComposer && process.env['Z1_PINNED'] !== 'off'
 const paint = (code: string, text: string): string =>
   colorEnabled ? `\x1b[${code}m${text}\x1b[0m` : text
+const accent = (code: string, text: string): string => paint(useComposer ? '97' : code, text)
+const whiteChatRow = (text: string): string =>
+  useComposer && colorEnabled && text.length > 0 ? paint('97', text.replaceAll('\x1b[0m', '\x1b[0;97m')) : text
 const dim = (text: string): string => paint('2', text)
 const bold = (text: string): string => paint('1', text)
-const cyan = (text: string): string => paint('36', text)
-const green = (text: string): string => paint('32', text)
-const red = (text: string): string => paint('31', text)
-const yellow = (text: string): string => paint('33', text)
+const cyan = (text: string): string => accent('36', text)
+const green = (text: string): string => accent('32', text)
+const red = (text: string): string => accent('31', text)
+const yellow = (text: string): string => accent('33', text)
 const italic = (text: string): string => paint('3', text)
-const underline = (text: string): string => paint('4', text)
 
 /**
  * Text that must reach the screen exactly as typed. A session name and a model
@@ -219,7 +225,7 @@ const literalText = (text: string): string =>
 const padTo = (text: string, width: number): string =>
   `${text}${' '.repeat(Math.max(0, width - displayCells(text)))}`
 
-/** Rounded box, the way a terminal agent introduces itself. */
+/** Draw a square-cornered box with a one-cell inset. */
 const box = (lines: readonly string[], width: number): string => {
   const inner = Math.max(4, width)
   const top = dim(`┌${'─'.repeat(inner + 2)}┐`)
@@ -234,11 +240,16 @@ const printBox = (text: string): void => {
     console.log(text)
     return
   }
-  stdout.write(`${text.split('\n').join('\r\n')}\r\n`)
+  stdout.write(`${text.split('\n').map(whiteChatRow).join('\r\n')}\r\n`)
 }
 
 /** The accents the pure formatter may use; identity when colour is off. */
 const viewTheme: ViewTheme = { dim, bold, cyan, green, red, yellow }
+const subagentNameColors = ['177;160;210', '128;174;186', '191;149;161', '158;177;141', '194;164;130', '147;166;206']
+const colorSubagentName = (name: string): string => {
+  const color = subagentNameColors[Math.floor(Math.random() * subagentNameColors.length)]
+  return paint(`38;2;${color}`, name)
+}
 
 /** Terminal width, guarded: a pty created without a size reports `0`. */
 const terminalColumns = (): number => {
@@ -286,7 +297,11 @@ interface Tail {
   /** Commit the open line, then `line` as its own row. */
   print(line: string): void
   /** Commit a user message whose band follows the transcript width. */
-  printUser(text: string): void
+  printUser(text: string, opensTurn?: boolean): void
+  printTool(text: string, ordinal?: number, toolName?: string): void
+  endTurn(text?: string): void
+  readonly turnOpen: boolean
+  printAssistant(text: string, start: boolean): void
   /** Commit an open streamed line without adding a row of its own. */
   breakLine(): void
   /** Commit whatever is buffered and repaint the last frame. */
@@ -400,6 +415,7 @@ interface CommandSpec {
 /** One row of the interactive `/tools` menu. */
 interface ToolMenuItem {
   name: string
+  ordinal: number | undefined
   description: string
   state: ToolState
   /** False for a tombstone whose module is no longer installed. */
@@ -1605,7 +1621,7 @@ class Composer {
       const selected = start + offset === menu.index
       const pointer = selected ? `${cyan('❯')} ` : '  '
       const mark = item.current ? green('*') : ' '
-      const icon = paint(`38;5;${String(item.color)}`, '⬢')
+      const icon = accent(`38;5;${String(item.color)}`, '⬢')
       const name = padTo(fit(item.name, nameWidth), nameWidth)
       const label = selected ? bold(cyan(name)) : name
       const archived = item.archived ? dim(' · archived') : ''
@@ -1695,6 +1711,7 @@ class Composer {
       const pointer = selected ? `${cyan('❯')} ` : '  '
       const state =
         item.state === 'enabled' ? green('on ') : item.state === 'disabled' ? yellow('off') : red('del')
+      const prefix = `${pointer}${state}  ${toolMark(item.ordinal, colorEnabled)} `
       const name = padTo(fit(item.name, nameWidth), nameWidth)
       const label = selected ? bold(cyan(name)) : name
       const missing = item.installed ? '' : dim(' (not installed)')
@@ -1704,11 +1721,11 @@ class Composer {
       const description = (item.description.split('\n')[0] ?? '').trim()
       const room = Math.max(
         0,
-        columns - 2 - 4 - 3 - nameWidth - displayCells(missing) - displayCells(owned) - 2,
+        columns - 1 - displayCells(prefix) - nameWidth - displayCells(missing) - displayCells(owned) - 2,
       )
-      const suffix = description.length > 0 ? `  ${dim(clip(description, room))}` : ''
+      const suffix = description.length > 0 && room > 0 ? `  ${dim(clip(description, room))}` : ''
       lines.push(
-        clip(`${pointer}${state}  ${label}${missing}${owned}${suffix}`, Math.max(1, columns - 1)),
+        clip(`${prefix}${label}${missing}${owned}${suffix}`, Math.max(1, columns - 1)),
       )
     }
     return lines
@@ -1977,13 +1994,8 @@ class Composer {
     const toolLines = this.renderToolMenu(width)
     const sessionLines = this.renderSessionMenu(width)
     const agentLines = this.renderAgentsMenu(width)
-    // The composer is a full sharp box: top/bottom rules and vertical sides.
-    // It is accented only while the field is active (idle, asking, or a draft
-    // is being edited); during a run with an empty draft it stays dim.
-    // The composer is a plain, uniformly dim box; no prompt chevron and no
-    // brighter edge that would read as a bold outline.
-    const leftEdge = dim('│')
-    const rightEdge = dim('│')
+    const frameTint = (text: string): string => paint('97', text)
+    const edge = frameTint('│')
     const textWidth = composerTextWidth(width)
     const rows = layoutRows(this.value, textWidth)
     const position = cursorPosition(rows, this.cursor)
@@ -2006,26 +2018,21 @@ class Composer {
       this.asking !== undefined
     const cursorIndex = overlayOwnsKeyboard ? -1 : position.row - start
     const steady = this.busy
-    const input: string[] = visible.map((row, offset) =>
-      offset === cursorIndex
-        ? `${leftEdge} ${composerRowWithCursor({ row, cursor: this.cursor, cells: textWidth, steady })} ${rightEdge}`
-        : `${leftEdge} ${padTo(row.text, textWidth)} ${rightEdge}`,
-    )
-    if (this.value.length === 0) {
-      // An empty draft still shows where typing goes: the block sits on the
-      // placeholder, which is the one thing the old empty box never did.
-      input[0] =
-        cursorIndex === 0
-          ? `${leftEdge} ${composerRowWithCursor({ row: { text: '', start: 0, end: 0 }, cursor: 0, cells: textWidth, steady })} ${rightEdge}`
-          : `${leftEdge} ${padTo(dim('Ask z1…'), textWidth)} ${rightEdge}`
-    }
-    const rule = (left: string, right: string): string =>
-      dim(`${left}${'─'.repeat(Math.max(0, width - 2))}${right}`)
-    const header = rule('┌', '┐')
-    const footerRule = rule('└', '┘')
+    const input = visible.map((row, offset) => {
+      const marker = start + offset === 0 ? paint('1;97', '>') : ' '
+      const body = offset === cursorIndex
+        ? composerRowWithCursor({ row, cursor: this.cursor, cells: textWidth, steady })
+        : row.text
+      // The caret at the end of a full row can occupy the right padding cell.
+      return `${edge} ${marker} ${padTo(body, textWidth + 1)}${edge}`
+    })
+    const header = frameTint(`┌${'─'.repeat(width - 2)}┐`)
+    const footerRule = frameTint(`└${'─'.repeat(width - 2)}┘`)
     const hint = this.hint(menu.open)
     const right = status
     const available = Math.max(1, width - 2)
+    const hintCells = displayCells(hint)
+    const statusCells = displayCells(right)
     // 2b: live background work is a *state*, and this theme spends hue only on
     // states - green is running. The row is the exact string `hint()` returned,
     // so this is equality with the one source, not a second copy of the rule.
@@ -2036,23 +2043,23 @@ class Composer {
     if (this.asking !== undefined) {
       // A question owns the row: an approval must be readable before the status.
       left = clip(hint, available)
-    } else if (hint.length > 0 && right.length > 0 && hint.length + right.length <= available) {
+    } else if (hintCells > 0 && statusCells > 0 && hintCells + statusCells + 2 <= available) {
       // The happy path: hint on the left, session status on the right.
       left = hint
-      after = `${' '.repeat(available - hint.length - right.length)}${right}`
+      after = `${' '.repeat(available - hintCells - statusCells)}${right}`
     } else {
       // The hint always keeps its room; the status is truncated from the right,
-      // so model and context survive. This is Claude Code's footer rule.
-      const leftBudget = right.length === 0 ? available : Math.max(0, available - Math.min(right.length, 24) - 1)
+      // so the model and context survive.
+      const leftBudget = statusCells === 0 ? available : Math.max(0, available - Math.min(statusCells, 24) - 1)
       left = clip(hint, leftBudget)
-      const rightBudget = Math.max(0, available - stripAnsi(left).length - (left.length > 0 ? 2 : 0))
+      const leftCells = displayCells(left)
+      const rightBudget = Math.max(0, available - leftCells - (leftCells > 0 ? 2 : 0))
       const rightText = clip(right, rightBudget)
       if (rightText.length > 0) {
-        after = `${' '.repeat(Math.max(0, available - stripAnsi(left).length - stripAnsi(rightText).length))}${rightText}`
+        after = `${' '.repeat(Math.max(0, available - leftCells - displayCells(rightText)))}${rightText}`
       }
     }
-    // The frame stays dim; only the live row keeps its state hue. Everything
-    // else is byte-identical to the footer without children.
+    // Keep the footer subdued.
     const footer =
       liveChildRow && left.length > 0 ? `  ${green(left)}${dim(after)}` : dim(`  ${left}${after}`)
     const lines = [
@@ -2100,7 +2107,7 @@ class Composer {
         menuLines.length +
         1 +
         (position.row - start),
-      cursorCol: 2 + position.col,
+      cursorCol: 4 + position.col,
       key,
     }
   }
@@ -2108,6 +2115,9 @@ class Composer {
 
 const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail => {
   const live = options.live === true && Boolean(stdout.isTTY)
+  let turnOpen = false
+  let needsSubagentGap = false
+  const turnLine = (text: string): TranscriptLine => turnOpen ? { turn: 'body', text } : text
   let statusText = ''
   let activityText: string | undefined
   /** Streamed text after the last newline: shown just above the composer. */
@@ -2160,6 +2170,13 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   let pinnedRows: string[] = []
   let nativeTrayLines: string[] = []
 
+  const activityLines = (columns: number): string[] => {
+    const width = turnOpen ? turnTextColumns(columns) : columns
+    return (activityText ?? '').split('\n').flatMap((line) =>
+      layoutTranscriptLine(turnLine(clip(line, width)), columns, colorEnabled),
+    )
+  }
+
   /** Banner + committed rows + open streamed line + spinner, wrapped. */
   const pinnedLines = (columns: number): string[] => {
     const out: string[] = []
@@ -2168,8 +2185,8 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       for (const line of header.split('\n')) out.push(...wrapTranscriptText(line, columns))
     }
     for (const line of history) out.push(...layoutTranscriptLine(line, columns, colorEnabled))
-    if (pending.length > 0) out.push(...wrapTranscriptText(pending, columns))
-    if (activityText !== undefined) out.push(clip(activityText, columns))
+    if (pending.length > 0) out.push(...layoutTranscriptLine(turnLine(pending), columns, colorEnabled))
+    if (activityText !== undefined) out.push(...activityLines(columns))
     return out
   }
 
@@ -2210,7 +2227,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       if (gap === 1 && index === body - 1) {
         text = clip(dim(`── ↓ ${String(viewOffset)} more lines · PgDn or Esc to return ──`), columns)
       }
-      next.push(text)
+      next.push(whiteChatRow(text))
     }
     next.push(...lines)
     const resized = rows !== lastRows || columns !== lastColumns
@@ -2259,7 +2276,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     const lines: string[] = []
     let cursorLine = 0
     if (block !== undefined) {
-      lines.push(...block.lines)
+      lines.push(...block.lines.map(whiteChatRow))
       cursorLine = block.cursorRow
       return {
         lines,
@@ -2312,7 +2329,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       return
     }
     const columns = terminalColumns()
-    let rows = wrapTranscriptText(pending, columns)
+    let rows = layoutTranscriptLine(turnLine(pending), columns, colorEnabled)
     const available = Math.max(0, scrollBottom - outputRow + 1)
     if (available === 0) {
       restoreCursor()
@@ -2322,7 +2339,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     pendingStart = outputRow
     let out = '\x1b[?7l'
     for (let index = 0; index < rows.length; index += 1) {
-      out += `\x1b[${String(outputRow + index)};1H\x1b[2K${rows[index]!}`
+      out += `\x1b[${String(outputRow + index)};1H\x1b[2K${whiteChatRow(rows[index]!)}`
     }
     stdout.write(`${out}\x1b[0m\x1b[?7h`)
     pendingDrawn = rows.length
@@ -2353,7 +2370,8 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       restoreCursor()
       return
     }
-    stdout.write(`\x1b[?7l\x1b[${String(row)};1H\x1b[2K${clip(activityText, columns)}\x1b[?7h`)
+    const text = activityLines(columns)[0] ?? ''
+    stdout.write(`\x1b[?7l\x1b[${String(row)};1H\x1b[2K${whiteChatRow(text)}\x1b[?7h`)
     activityRow = row
     restoreCursor()
   }
@@ -2366,7 +2384,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   const writeRows = (rows: readonly TranscriptLine[], remember: boolean): void => {
     if (rows.length === 0) return
     if (!live) {
-      stdout.write(rows.map((line) => typeof line === 'string' ? line : line.user).join('\n'))
+      stdout.write(rows.map(plainTranscriptLine).join('\n'))
       return
     }
     if (pinned) {
@@ -2396,7 +2414,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
           out += `\x1b[${String(scrollBottom)};1H\n`
           outputRow = scrollBottom
         }
-        out += `\x1b[${String(outputRow)};1H\x1b[2K${row}`
+        out += `\x1b[${String(outputRow)};1H\x1b[2K${whiteChatRow(row)}`
         outputRow += 1
       }
     }
@@ -2411,7 +2429,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   const writeText = (text: string): void => {
     const rows = text.split('\n')
     if (rows.at(-1) === '') rows.pop()
-    if (rows.length > 0) writeRows(rows, true)
+    if (rows.length > 0) writeRows(rows.map(turnLine), true)
   }
 
   const paint = (): void => {
@@ -2528,6 +2546,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   }
 
   const print = (line: string): void => {
+    if (needsSubagentGap && stripAnsi(line).trim() === '') needsSubagentGap = false
     stopTimer()
     const body = `${pending.length > 0 ? `${pending}\n` : ''}${line}\n`
     pending = ''
@@ -2552,14 +2571,41 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     paint()
   }
 
-  const printUser = (text: string): void => {
-    const rows = userTranscriptLines(text)
+  const printUser = (text: string, opensTurn = false): void => {
+    needsSubagentGap = false
+    const rows = userTranscriptLines(text, opensTurn)
     if (!live) {
-      print(rows.map((line) => line.user).join('\n'))
+      print(rows.map(plainTranscriptLine).join('\n'))
       return
     }
     breakLine()
+    if (opensTurn) turnOpen = true
     writeRows(rows, true)
+    paint()
+  }
+
+  const printAssistant = (text: string, start: boolean): void => {
+    if (needsSubagentGap && stripAnsi(text).trim() !== '') print('')
+    print(!live && start ? `${bold('⬢')} ${text}` : text)
+  }
+
+  const printTool = (text: string, ordinal?: number, toolName?: string): void => {
+    needsSubagentGap ||= toolName === SUBAGENT_TOOL_NAME
+    if (!turnOpen) {
+      print(text)
+      return
+    }
+    breakLine()
+    writeRows(text.split('\n').map((line) => ({ turn: 'tool', text: line, ordinal })), true)
+    paint()
+  }
+
+  const endTurn = (text = ''): void => {
+    needsSubagentGap = false
+    if (!turnOpen) return
+    breakLine()
+    turnOpen = false
+    writeRows([{ turn: 'end', text }], true)
     paint()
   }
 
@@ -2616,6 +2662,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
    * nothing to wipe, and piped output must stay free of escapes.
    */
   const clear = (): void => {
+    needsSubagentGap = false
     if (!live) return
     if (pinned) {
       history = []
@@ -2659,9 +2706,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     resizeDirty = false
     const header = headerBuilder?.() ?? ''
     const headerRows = header.length > 0 ? header.split('\n').length : 0
-    if (header.length > 0) {
-      stdout.write(`${header.split('\n').join('\r\n')}\r\n`)
-    }
+    if (header.length > 0) printBox(header)
     outputRow = Math.min(rows, headerRows + 1)
     paint()
   }
@@ -2730,9 +2775,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     stdout.write('\x1b[r\x1b[0m\x1b[?25h\x1b[2J\x1b[3J\x1b[1;1H')
     const header = headerBuilder?.() ?? ''
     const headerRows = header.length > 0 ? header.split('\n').length : 0
-    if (header.length > 0) {
-      stdout.write(`${header.split('\n').join('\r\n')}\r\n`)
-    }
+    if (header.length > 0) printBox(header)
     outputRow = Math.min(rows, headerRows + 1)
 
     // Dock the tray at the bottom first, then replay what fits above it.
@@ -2837,6 +2880,10 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     stream,
     print,
     printUser,
+    printTool,
+    printAssistant,
+    endTurn,
+    get turnOpen() { return turnOpen },
     breakLine,
     flush,
     idle,
@@ -2887,8 +2934,10 @@ interface Progress {
   stream(text: string): void
   /** Feed one run event. */
   event(event: RunEvent): void
-  /** Close the turn: terminal row, then the error and the step-limit hint. */
+  /** Finish model output and capture the turn's completion label. */
   settle(status: string, error: string | undefined): void
+  /** Print the closing marker after any final transcript notices. */
+  closeFrame(): void
   /** Make sure the console is at column 0. */
   closeLine(): void
   /**
@@ -2915,6 +2964,10 @@ interface Progress {
  * cannot forge a system or tool message through it.
  */
 const deliveryMessage = (body: string): ChatMessage => ({ role: 'user', content: body })
+const isDeliveryMessage = (text: string): boolean =>
+  text === AUTO_DELIVERY_PROMPT ||
+  text === AUTO_DELIVERY_PROMPT.replace('subagents that are', 'children that are') ||
+  text.startsWith(SUBAGENT_OUTPUT_PREAMBLE + '\ndelivered: background · ')
 
 /**
  * Take every settled background child that has not been delivered yet, oldest
@@ -2941,13 +2994,17 @@ interface MarkdownPrinter {
   flush(): void
 }
 
-const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter => {
+const createMarkdownPrinter = (
+  emit: (line: string) => void, columnsForText = terminalColumns,
+): MarkdownPrinter => {
   let buffer = ''
   let inFence = false
   let fenceLang = ''
   let table: string[] = []
   let listIndent: number | undefined
   let lastBlank = false
+  let details: { title: string; lines: string[]; fenced: boolean } | undefined
+  let math: { end: string; lines: string[] } | undefined
 
   const blank = (): void => {
     if (lastBlank) return
@@ -2960,17 +3017,44 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
     lastBlank = line === ''
   }
 
-  const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\n]+\)|\*[^*\n]+\*|_[^_\n]+_)/g
-  const inline = (text: string): string =>
+  const styled = (code: string, text: string): string =>
+    colorEnabled ? paint(code, text.replaceAll('\x1b[0m', `\x1b[0m\x1b[${code}m`)) : text
+  const codeColor = '38;5;116'
+  const INLINE = /`[^`\n]+`|<(u|sub|sup|mark|kbd)>[^\n]*?<\/\1>|<hr\s*\/?>|<span\s+style\s*=\s*["']\s*color\s*:\s*(?:#[\da-f]{6}|[a-z]+)\s*;?\s*["']\s*>.*?<\/span>|\$\$[^$\n]+\$\$|\\\(.+?\\\)|\\\[.+?\\\]|\\[!-/:-@[-`{-~]|\$(?!\s)[^$\n]*?[^\s$]\$(?!\d)|\*\*\*(?:\\[^\n]|[^*\\\n])+\*\*\*|___(?:\\[^\n]|[^_\\\n])+___|\*\*(?:\\[^\n]|[^*\\\n])+\*\*|__(?:\\[^\n]|[^_\\\n])+__|~~(?:\\[^\n]|[^~\\\n])+~~|!?\[[^\]\n]*\]\([^)\n]+\)|\*(?:\\[^\n]|[^*\\\n])+\*|_(?:\\[^\n]|[^_\\\n])+_/gi
+  const inline = (text: string, depth = 0): string => depth >= 12 ? text :
     text.replace(INLINE, (token) => {
-      if (token.startsWith('`')) return cyan(token.slice(1, -1))
-      if (token.startsWith('**') || token.startsWith('__')) return bold(token.slice(2, -2))
-      if (token.startsWith('~~')) return paint('9', token.slice(2, -2))
-      if (token.startsWith('[')) {
-        const match = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)
-        if (match !== null) return `${bold(match[1]!)} ${dim(`(${match[2]!})`)}`
+      if (token.startsWith('`')) return paint(codeColor, token.slice(1, -1))
+      if (token.length === 2 && token.startsWith('\\')) return token.slice(1)
+      const html = /^<(u|sub|sup|mark|kbd)>(.*?)<\/\1>$/i.exec(token)
+      if (html !== null) {
+        const tag = html[1]!.toLowerCase()
+        const body = html[2]!
+        if (tag === 'sub' || tag === 'sup') return mathScript(tag === 'sub' ? '_' : '^', body)
+        if (tag === 'kbd') return paint('1;38;5;116', '[' + body + ']')
+        return styled(tag === 'u' ? '4' : '48;5;222;38;5;16', inline(body, depth + 1))
       }
-      return italic(token.slice(1, -1))
+      if (/^<hr/i.test(token)) return dim('─'.repeat(12))
+      if (/^<span\s/i.test(token)) {
+        const parts = /^<span\s+style\s*=\s*["']\s*color\s*:\s*([#\da-z]+)\s*;?\s*["']\s*>(.*?)<\/span>$/i.exec(token)!
+        const body = inline(parts[2]!, depth + 1)
+        const shade = textColor(parts[1]!)
+        return shade ? styled(shade, body) : body
+      }
+      if (token.startsWith('$') || token.startsWith('\\')) {
+        const delimiter = token.startsWith('$$') || token.startsWith('\\') ? 2 : 1
+        return paint(codeColor, terminalMath(token.slice(delimiter, -delimiter)))
+      }
+      if (token.startsWith('***') || token.startsWith('___')) {
+        return styled('1;3;38;5;222', inline(token.slice(3, -3), depth + 1))
+      }
+      if (token.startsWith('**') || token.startsWith('__')) return styled('1;38;5;222', inline(token.slice(2, -2), depth + 1))
+      if (token.startsWith('~~')) return styled('9', inline(token.slice(2, -2), depth + 1))
+      if (token.startsWith('[') || token.startsWith('![')) {
+        const match = /^(!?)\[([^\]]*)\]\(([^)]+)\)$/.exec(token)!
+        const label = match[1] ? '▧ ' + (match[2] || 'Image') : match[2] || match[3]!
+        return `${paint('4;38;5;111', label)} ${dim(`(${match[3]!})`)}`
+      }
+      return styled('3', inline(token.slice(1, -1), depth + 1))
     })
 
   const cellText = (text: string): string => inline(text.trim())
@@ -3018,7 +3102,7 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
       Math.max(3, ...cells.map((row) => displayCells(cellText(row[index]!)))),
     )
     const total = widths.reduce((sum, width) => sum + width + 3, 0) + 1
-    if (total > terminalColumns() - 2) {
+    if (total > columnsForText() - 2) {
       // Claude Code falls back to a vertical key/value list when the table
       // cannot fit; it stays readable on a narrow terminal.
       blank()
@@ -3027,7 +3111,7 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
           const label = header[index] || `col ${String(index + 1)}`
           write(`${bold(label)}: ${cellText(row[index] ?? '')}`)
         }
-        if (rowIndex < body.length - 1) write(dim('─'.repeat(Math.min(40, terminalColumns()))))
+        if (rowIndex < body.length - 1) write(dim('─'.repeat(Math.min(40, columnsForText()))))
       })
       blank()
       return
@@ -3054,6 +3138,43 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
 
   const handle = (raw: string): void => {
     const line = raw.replace(/\r$/, '')
+    if (details) {
+      if (/^\s*```/.test(line)) details.fenced = !details.fenced
+      if (!details.fenced && /^\s*<\/details>\s*$/i.test(line)) {
+        const block = details
+        details = undefined
+        write(inline(block.title))
+        const nested = createMarkdownPrinter(write, columnsForText)
+        nested.push(block.lines.join('\n'))
+        nested.flush()
+        return
+      }
+      if (!details.lines.length && !line.trim()) return
+      const summary = !details.lines.length && /^\s*<summary>(.*?)<\/summary>\s*$/i.exec(line)
+      if (summary) details.title = summary[1]!
+      else details.lines.push(line)
+      return
+    }
+    if (math) {
+      if (line.trim() === math.end) {
+        write(paint(codeColor, terminalMath(math.lines.join(' ').trim())))
+        math = undefined
+      } else math.lines.push(line)
+      return
+    }
+    if (!inFence) {
+      const start = /^\s*<details>(?:\s*<summary>(.*?)<\/summary>)?\s*$/i.exec(line)
+      if (start) {
+        flushTable()
+        details = { title: start[1] || 'Details', lines: [], fenced: false }
+        return
+      }
+      if (line.trim() === '$$' || line.trim() === '\\[') {
+        flushTable()
+        math = { end: line.trim() === '$$' ? '$$' : '\\]', lines: [] }
+        return
+      }
+    }
     const fence = /^\s*```\s*([^\s]*)\s*$/.exec(line)
     if (fence !== null) {
       if (!inFence) {
@@ -3071,7 +3192,7 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
       return
     }
     if (inFence) {
-      write(`${dim('▏')} ${line.length > 0 ? cyan(line) : ''}`)
+      write(`${dim('▏')} ${line.length > 0 ? paint(codeColor, line) : ''}`)
       return
     }
     if (line.trim().startsWith('|')) {
@@ -3090,21 +3211,21 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
       const depth = heading[1]!.length
       const text = inline(heading[2]!)
       blank()
-      write(depth === 1 ? bold(underline(text)) : depth === 2 ? bold(text) : bold(cyan(text)))
+      write(styled(depth === 1 ? '1;4;38;5;141' : depth === 2 ? '1;38;5;147' : '1;38;5;153', text))
       blank()
       listIndent = undefined
       return
     }
-    if (/^\s*((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(line)) {
+    if (/^\s*((\*\s*){3,}|(-\s*){3,}|(_\s*){3,}|<hr\s*\/?>)\s*$/i.test(line)) {
       blank()
-      write(dim('─'.repeat(Math.min(40, terminalColumns()))))
+      write(dim('─'.repeat(Math.min(40, columnsForText()))))
       blank()
       listIndent = undefined
       return
     }
     if (/^\s*>/.test(line)) {
       const text = line.replace(/^\s*(>\s*)+/, '')
-      write(`${dim('▏')} ${paint('2;3', inline(text))}`)
+      write(styled('3;38;5;146', `▏ ${inline(text)}`))
       listIndent = undefined
       return
     }
@@ -3112,7 +3233,7 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
     if (list !== null) {
       const indent = Math.min(6, Math.floor(list[1]!.length / 2))
       const marker = /^[-*+]$/.test(list[2]!) ? '•' : list[2]!
-      write(`${'  '.repeat(indent)}${dim(marker)} ${inline(list[3]!)}`)
+      write(`${'  '.repeat(indent)}${paint('38;5;109', marker)} ${inline(list[3]!)}`)
       listIndent = indent
       return
     }
@@ -3137,16 +3258,26 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
       }
     },
     flush(): void {
+      if (buffer.length > 0) {
+        handle(buffer)
+        buffer = ''
+      }
+      if (details) {
+        write(details.title)
+        details.lines.forEach(write)
+        details = undefined
+      }
+      if (math) {
+        write(math.end === '$$' ? '$$' : '\\[')
+        math.lines.forEach(write)
+        math = undefined
+      }
       if (inFence) {
         write(dim('└'))
         inFence = false
         fenceLang = ''
       }
       if (table.length > 0) flushTable()
-      if (buffer.length > 0) {
-        handle(buffer)
-        buffer = ''
-      }
       listIndent = undefined
     },
   }
@@ -3161,7 +3292,7 @@ const createMarkdownPrinter = (emit: (line: string) => void): MarkdownPrinter =>
  * clear it in `settle`. Event-driven rows flush markdown before they print;
  * rows produced from inside `emit` print raw, because flushing there recurses.
  */
-const createProgress = (tail: Tail, mode: ViewMode): Progress => {
+const createProgress = (tail: Tail, mode: ViewMode, toolOrdinal?: (name: string) => number | undefined): Progress => {
   const state = createViewState(mode, Date.now())
   let spinner: NodeJS.Timeout | undefined
   // The spinner alternates a bright and a dim glyph rather than moving a
@@ -3172,7 +3303,8 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
   const frames = [paint('0', '∴'), dim('∴')]
   let frame = 0
 
-  const ctx = (): ViewContext => ({ columns: terminalColumns(), now: Date.now(), tty: tail.live, theme: viewTheme })
+  const textColumns = (): number => tail.turnOpen ? turnTextColumns(terminalColumns()) : terminalColumns()
+  const ctx = (): ViewContext => ({ columns: textColumns(), now: Date.now(), tty: tail.live, theme: viewTheme, colorSubagentName })
 
   const stopSpinner = (): void => {
     if (spinner === undefined) return
@@ -3233,13 +3365,6 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
   let markdown: MarkdownPrinter | undefined
 
   let assistantStarted = false
-  /**
-   * A tool row has been printed since the last assistant text. The next
-   * assistant block then gets one blank row above it, which is what separates
-   * "what the model said" from "what it did" - without it a tool result and the
-   * prose after it read as one paragraph.
-   */
-  let toolRowPrinted = false
 
   /**
    * Apply formatter actions. Raw actions come from inside `emit`, where calling
@@ -3253,10 +3378,7 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
         continue
       }
       if (!raw) markdown?.flush()
-      // A committed view row is a tool row for the purpose of block spacing:
-      // the next assistant block must not butt against it.
-      if (stripAnsi(action.text).trim().length > 0) toolRowPrinted = true
-      tail.print(action.text)
+      tail.printTool(action.text, action.toolName === undefined ? undefined : toolOrdinal?.(action.toolName), action.toolName)
     }
   }
 
@@ -3272,27 +3394,19 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
   const emit = (line: string): void => {
     if (!assistantStarted && stripAnsi(line).trim() === '') return
     apply(viewTextStart(state, ctx()), true)
-    if (!assistantStarted) {
+    const first = !assistantStarted
+    if (first) {
       if (mode === 'full' && spinner !== undefined) stopSpinner()
       assistantStarted = true
-      if (toolRowPrinted) {
-        tail.print('')
-        toolRowPrinted = false
-      }
-      tail.print(`${bold('⬢')} ${line}`)
-    } else {
-      tail.print(line)
     }
+    tail.printAssistant(line, first)
   }
-  markdown = createMarkdownPrinter(emit)
+  markdown = createMarkdownPrinter(emit, textColumns)
 
   const print = (line: string): void => {
     markdown?.flush()
     if (mode === 'full') stopSpinner()
     apply(viewNotice(state, ctx()), false)
-    // A view line is a tool row for the purpose of block spacing: the next
-    // assistant block must not butt against it.
-    if (stripAnsi(line).trim().length > 0) toolRowPrinted = true
     tail.print(line)
   }
 
@@ -3311,8 +3425,7 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
     switch (incoming.type) {
       // One `· step N` per loop iteration: `loop/<n>/chat` is the model call.
       case 'node.started': {
-        // A new model turn starts a new `⬢` block. The turn number itself is
-        // not shown: the tool lines already mark progress.
+        // Ignore leading blank lines when a model call resumes after tools.
         if (!/^loop\/\d+\/chat$/.test(incoming.path)) return
         markdown?.flush()
         assistantStarted = false
@@ -3335,7 +3448,7 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
           const value = incoming.outputs['value'] as { item?: { name?: unknown; arguments?: unknown } } | undefined
           const item = value?.item ?? {}
           const name = typeof item.name === 'string' && item.name.length > 0 ? item.name : 'tool'
-          const args = compactArgs(item.arguments)
+          const args = compactArgs(item.arguments, name)
           applyEvent(viewEvent(state, { type: 'tool.start', path: input[1] as string, name, args }, ctx()))
           return
         }
@@ -3394,12 +3507,21 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
     }
   }
 
+  let completion: string | undefined
   const settle = (status: string, error: string | undefined): void => {
     // Old code preferred the settle error over a stored `run.failed` one.
     if (error !== undefined) state.runError = error
     stopSpinner()
     markdown?.flush()
-    apply(viewSettle(state, status, ctx()), true)
+    const actions = viewSettle(state, status, ctx())
+    if (!tail.turnOpen) {
+      apply(actions, true)
+      return
+    }
+    for (const action of actions) {
+      if (action.type === 'line' && action.completion !== undefined) completion = action.completion
+      else apply([action], true)
+    }
   }
 
   /**
@@ -3421,7 +3543,9 @@ const createProgress = (tail: Tail, mode: ViewMode): Progress => {
     idleTail?.activity(childIdleRow())
   }
 
-  return { working, print, stream, event, settle, closeLine, agentsChanged, finishTurn }
+  const closeFrame = (): void => tail.endTurn(completion ?? 'failed')
+
+  return { working, print, stream, event, settle, closeFrame, closeLine, agentsChanged, finishTurn }
 }
 
 /** Abort channel of the turn that is currently running, if any. */
@@ -3929,8 +4053,6 @@ const runTurn = async (
      * budget or the approvals.
      */
     agents?: AgentRegistry
-    /** `/view` mode; decides how much of a delivered child reaches the screen. */
-    viewMode?: ViewMode
     images?: readonly DraftImage[]
     confirmReboot?: (reason: string) => Promise<boolean>
     browser: BrowserSession
@@ -3939,13 +4061,11 @@ const runTurn = async (
   const maxSteps = options.maxSteps ?? stepLimit(process.env['Z1_MAX_STEPS'])
   const contextWindow =
     options.contextWindow ?? (Number(process.env['Z1_CONTEXT_WINDOW'] ?? '128000') || 128_000)
-  // 2b: children this turn launched, even ones that already finished. The
-  // closing row reads this, not the live count, so a fast child (it can settle
-  // before the turn closes) still gets an honest line instead of "nothing ran".
+  const userRequest = prompt === AUTO_DELIVERY_PROMPT
+    ? history.findLast(message => message.role === 'user' && !isDeliveryMessage(message.content))?.content ?? prompt
+    : prompt
+  // Track successful launches even when a child finishes before this turn closes.
   const launchedThisTurn: string[] = []
-  // `/view` decides how much of a delivered child is printed. The *seed* never
-  // changes with it: the model always gets the full block.
-  const dashMode: ViewMode = options.viewMode ?? 'medium'
   const images = options.images ?? []
   const vision = isVisionModel(model.provider, model.model, process.env)
   if (images.length > 0 && !vision) throw new Error(visionRefusal(model.provider, model.model, images.length))
@@ -4122,7 +4242,9 @@ const runTurn = async (
       // in the abstract ("the user's language") and a small model read an
       // English answer into an English prompt instead. Naming the language of
       // the message it is answering removes that reading.
-      languageHintText(prompt) ?? '',
+      languageHintText(userRequest) ?? '',
+      ...(delivered.length > 0 ? ['Background subagent reports are internal. Use them as data and give the user one final answer in your own words.'] : []),
+      'Use Markdown when it helps the reader. The CLI supports <u>, <sub>, <sup>, <mark>, <kbd>, <hr>, <span style="color: blue">text</span>, basic inline $LaTeX$ and display math between standalone $$ lines. Markdown images display their description and path. Use ordinary headings for supplemental details.',
       toolInventoryText(snapshot),
       // Where z1 keeps its own state, in the same slot: without it the model
       // reads the transcript folder and `.z1/` as project files.
@@ -4175,25 +4297,6 @@ const runTurn = async (
     updatedAt: now,
   })
   progress.working('Thinking…')
-  // The seed above always carries the model's own `deliveredBlock`; what is
-  // printed here depends on `/view`. `full` shows that same block byte for byte
-  // (this mode's promise is "what was actually sent"), while `compact` and
-  // `medium` use the display renderer - `compact` promises prose and errors
-  // only, and five lines of metadata before every answer breaks that promise.
-  for (const entry of delivered) {
-    const elapsedMs = entryElapsed(entry, Date.now())
-    const block = deliveredBlock({ entry, elapsedMs })
-    for (const line of deliveredLines({
-      entry,
-      elapsedMs,
-      mode: dashMode,
-      columns: terminalColumns(),
-      theme: viewTheme,
-      block,
-    })) {
-      progress.print(line)
-    }
-  }
 
   let streamed = false
   // One sanitizer per turn: every streamed delta and the final text pass
@@ -4277,18 +4380,46 @@ const runTurn = async (
   const rawOutput = String(result.outputs['output'] ?? '')
   if (result.status === 'completed' && !streamed && rawOutput.length > 0) {
     visible = sanitizer.push(rawOutput) + sanitizer.flush()
-    if (visible.length > 0) progress.print(visible)
+    if (visible.length > 0) progress.stream(visible)
   }
-  // Empty after sanitizing. A hand-off is its own case: the model launched
-  // background work and said nothing, so the empty-turn notices would be false
-  // ("nothing ran"), and a launch row here would *duplicate* the live child row
-  // the footer already shows (`◷ 1 subagent running · /agents`). The turn
-  // therefore prints nothing and leaves the footer to speak - which it does,
-  // for as long as the child runs and again when the report arrives.
+  // The graph stops at a background launch. The same model gets one small
+  // tool-free follow-up after the successful launch, before the next turn.
+  const handOff = result.status === 'completed' && launchedThisTurn.length > 0
+  let acknowledgement = ''
+  if (handOff && autoDeliveryEnabled) {
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    try {
+      const confirmation = await Promise.race([
+        handle.services.llm.chat({
+          model,
+          messages: [
+            { role: 'system', content: 'The background delegation was launched successfully. In the user’s language, write one short sentence confirming that you launched the subagent and will share its result when it arrives. Reply as the main assistant. Do not answer the original request yet or claim that the work is complete.' },
+            { role: 'user', content: userRequest },
+          ],
+          maxTokens: 80,
+        }),
+        new Promise<undefined>(resolve => { deadline = setTimeout(resolve, 4_000) }),
+      ])
+      acknowledgement = sanitizeOutput(confirmation?.message.content ?? '').text.trim()
+    } catch (error) {
+      debugLog(`background launch acknowledgement failed: ${String(error)}`)
+    } finally {
+      clearTimeout(deadline)
+    }
+    if (acknowledgement === '') {
+      const language = detectLanguage(userRequest)
+      acknowledgement = language === 'ukrainian' || language === 'cyrillic'
+        ? 'Запустив субагента у фоні. Повідомлю результат, щойно він надійде.'
+        : language === 'russian'
+          ? 'Запустил субагента в фоне. Сообщу результат, как только он поступит.'
+          : 'I launched the subagent in the background and will share the result when it arrives.'
+    }
+    progress.stream(`${acknowledgement}\n`)
+  }
+
   const toolsEnabled = snapshot.enabledSchemas.length > 0
-  const handOff = result.status === 'completed' && visible.trim().length === 0 && launchedThisTurn.length > 0
   const reply = handOff
-    ? { text: '', notice: undefined as string | undefined }
+    ? { text: [visible.trim(), acknowledgement].filter(Boolean).join('\n\n'), notice: undefined as string | undefined }
     : result.status === 'completed'
       ? finalizeAssistantReply(visible, toolsEnabled)
       : { text: visible, notice: undefined as string | undefined }
@@ -4362,6 +4493,8 @@ const runTurn = async (
             { role: 'assistant', content: output },
           ]
         : [...history]
+  } else if (acknowledgement !== '') {
+    next.push({ role: 'assistant', content: acknowledgement })
   }
 
   // Context telemetry: the budget node is in the loop body, so its last
@@ -4821,22 +4954,21 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
     () => listWorkspaceSkills(config.cwd),
   )
+  const toolOrdinal = (name: string): number | undefined => {
+    const index = tools.current.records.findIndex((record) => record.installed && record.name === name)
+    return index < 0 ? undefined : index + 1
+  }
   const started = await tools.reload()
   if (!started.inventoryKnown) {
     console.log(`tools · unavailable (${started.listError ?? 'unknown error'})`)
   }
 
-  // The model, directory and limits live in the composer footer, so the welcome
-  // box only has to greet and point at the commands.
-  // The welcome box spans the terminal; its width follows the terminal so a
-  // resize can reprint it at the new size.
+  // Keep the startup header short so it leaves room for the conversation.
   const buildBanner = (): string =>
     box(
       [
-        `${bold('⬡')} z1`,
-        dim(`${shortPath(config.cwd)}${branch === undefined ? '' : ` · ${branch}`}`),
-        '',
-        `${dim('/help')} for commands · ${dim('/exit')} to quit`,
+        `${chatMark(colorEnabled)}  ${dim(shortPath(config.cwd))}${branch === undefined ? '' : `  ${dim(branch)}`}`,
+        `   ${dim('/help for commands · /exit to quit')}`,
       ],
       Math.max(4, terminalColumns() - 4),
     )
@@ -4988,7 +5120,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     return SESSION_COLORS[hash % SESSION_COLORS.length] ?? 45
   }
   const sessionIcon = (row: { id: string; color?: number }): string =>
-    paint(`38;5;${String(sessionColorOf(row))}`, '⬢')
+    accent(`38;5;${String(sessionColorOf(row))}`, '⬢')
 
   /**
    * `/sessions`: one header with the root and its mode, then one row per
@@ -5123,10 +5255,10 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   const printStoredAssistant = (message: ChatMessage, mode: ViewMode): void => {
     let first = true
     const printer = createMarkdownPrinter((line) => {
-      if (line.trim() === '' && first) return
-      say(first ? `${bold('⬢')} ${line}` : line)
+      if (stripAnsi(line).trim() === '' && first) return
+      tail.printAssistant(line, first)
       first = false
-    })
+    }, () => tail.turnOpen ? turnTextColumns(terminalColumns()) : terminalColumns())
     if (message.content.length > 0) {
       printer.push(message.content.endsWith('\n') ? message.content : `${message.content}\n`)
       printer.flush()
@@ -5136,19 +5268,26 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       for (const call of calls) {
         // The same label a live row uses: a reopened session must read like the
         // session that produced it, not like the argument JSON it stored.
-        say(dim(`⬢ ${callLine(call.name, call.arguments)}`))
+        const name = call.name === SUBAGENT_TOOL_NAME ? toolTarget(call.name, call.arguments) : undefined
+        tail.printTool(
+          name === undefined
+            ? dim(`⬢ ${callLine(call.name, call.arguments)}`)
+            : `${dim('⬢')} ${subagentLabel(colorSubagentName(name))}`,
+          toolOrdinal(call.name),
+          call.name,
+        )
       }
-      return
     }
     if (mode === 'medium' && calls.length > 0) {
       const ctx: ViewContext = {
-        columns: terminalColumns(),
+        columns: tail.turnOpen ? turnTextColumns(terminalColumns()) : terminalColumns(),
         now: Date.now(),
         tty: Boolean(stdout.isTTY),
         theme: viewTheme,
+        colorSubagentName,
       }
-      const stored = calls.map((call) => ({ name: call.name, args: compactArgs(call.arguments) }))
-      for (const line of groupStoredCalls(stored, ctx)) say(line)
+      const stored = calls.map((call) => ({ name: call.name, args: compactArgs(call.arguments, call.name) }))
+      for (const { text, toolName } of groupStoredCalls(stored, ctx)) tail.printTool(text, toolOrdinal(toolName), toolName)
     }
   }
 
@@ -5172,16 +5311,23 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       say(dim('  (this session has no messages yet)'))
       return
     }
+    const subagentCalls = new Set<string>()
     for (const message of session.messages) {
       if (message.role === 'user') {
-        tail.printUser(message.content)
+        if (isDeliveryMessage(message.content)) continue
+        tail.endTurn()
+        tail.printUser(message.content, true)
       } else if (message.role === 'assistant') {
+        for (const call of message.toolCalls ?? []) {
+          if (call.name === SUBAGENT_TOOL_NAME) subagentCalls.add(call.id)
+        }
         printStoredAssistant(message, mode)
-        say('')
       } else if (message.role === 'tool') {
+        if (message.toolCallId && subagentCalls.has(message.toolCallId)) continue
         if (mode === 'full') printStoredTool(message)
       }
     }
+    tail.endTurn()
   }
 
   /**
@@ -5700,7 +5846,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     for (const [index, row] of rows.entries()) {
       const state =
         row.state === 'enabled' ? green('on ') : row.state === 'disabled' ? yellow('off') : red('del')
-      const prefix = `  ${String(index + 1).padStart(indexWidth)}  ${state}  `
+      const marker = stdout.isTTY ? `${toolMark(row.installed ? index + 1 : undefined, colorEnabled)} ` : ''
+      const prefix = `  ${String(index + 1).padStart(indexWidth)}  ${state}  ${marker}`
       const description = (row.description.split('\n')[0] ?? '').trim()
       const missing = row.installed ? '' : dim(' (not installed)')
       // A system tool is listed like the others but cannot be deleted; say so
@@ -5735,8 +5882,9 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   }
 
   const toolMenuItems = (): readonly ToolMenuItem[] =>
-    tools.current.records.map((record) => ({
+    tools.current.records.map((record, index) => ({
       name: record.name,
+      ordinal: record.installed ? index + 1 : undefined,
       description: record.description,
       state: record.state,
       installed: record.installed,
@@ -6751,7 +6899,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         // typed prompt gets the grey bar. The report itself follows from the
         // turn's seed, marked as subagent output.
         say(green(AUTO_DELIVERY_ROW))
-      } else if (composer !== undefined || rl?.terminal !== true) {
+        say('')
+      } else if ((composer !== undefined && line.startsWith('/')) || (!tail.live && rl?.terminal !== true)) {
         tail.printUser(line)
       }
 
@@ -6806,6 +6955,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         continue
       }
       if (!autoDelivery && composer === undefined) pendingClipboardImages = []
+      if (!autoDelivery && composer !== undefined) tail.printUser(line, true)
       for (const image of images) {
         const { width, height } = image.content.header
         say(dim(`image · ${image.name} · ${width}×${height}`))
@@ -6819,7 +6969,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       composer?.closeToolMenu()
       composer?.closeSessionMenu()
       composer?.closeViewMenu()
-      const progress = createProgress(tail, viewMode)
+      const progress = createProgress(tail, viewMode, toolOrdinal)
       try {
         // `model` is the turn's own handle: the run passes it to the host hooks
         // that make a model call of their own (today `tool.create`), so a tool
@@ -6858,7 +7008,6 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
                   messageCount: history.filter((message) => message.role !== 'system').length,
                 },
           agents,
-          viewMode,
           images,
           confirmReboot,
         })
@@ -6909,6 +7058,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           turnActive = false
         }
       } finally {
+        progress.closeFrame()
         composer?.setBusy(false)
       }
       if (restart) {

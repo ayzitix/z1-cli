@@ -130,6 +130,13 @@ const settled = entryOf({ output: ANSWER, outcome: 'completed' })
   assert.equal(lines.length, 4, 'one head row and three answer rows')
 }
 
+{
+  const url = 'https://example.test/' + 'query'.repeat(15)
+  const lines = render(entryOf({ output: `first\r\n\u2063\r\n${url}`, outcome: 'completed' }), 'medium', 40)
+  assert.equal(lines[2], '  │ ')
+  assert.equal(lines.slice(3).map(line => line.slice('  │ '.length)).join(''), url)
+}
+
 // --------------------------- the three modes really differ
 
 {

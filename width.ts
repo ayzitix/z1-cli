@@ -52,6 +52,15 @@ export const displayCells = (text: string): number => {
   return total
 }
 
+/** Keep styled words intact when they fit on a fresh terminal row. */
+export function* wrapTokens(line: string, limit: number): Generator<{ text: string; wordWidth: number }> {
+  for (const match of line.matchAll(/[^ \t]+|[ \t]+/g)) {
+    const text = match[0]
+    const width = /^[ \t]/.test(text) ? 0 : displayCells(text)
+    yield { text, wordWidth: width <= limit ? width : 0 }
+  }
+}
+
 /**
  * One unbreakable piece of output: a base code point, any zero-cell marks that
  * follow it, and — when the base ends in a ZWJ — the next base and its marks.

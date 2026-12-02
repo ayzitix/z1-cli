@@ -222,19 +222,23 @@ export const toolLabel = (name: string, args: unknown): string | undefined => {
     try {
       const parsed: unknown = JSON.parse(raw)
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return `${verb} ${headText(raw)}`
+        return name === 'subagent' ? verb : `${verb} ${headText(raw)}`
       }
       record = parsed as Record<string, unknown>
     } catch {
-      return `${verb} ${headText(raw)}`
+      return name === 'subagent' ? verb : `${verb} ${headText(raw)}`
     }
   } else if (typeof args === 'object' && !Array.isArray(args)) {
     record = args as Record<string, unknown>
   } else {
     const text = asText(args)
-    return text === undefined ? verb : `${verb} ${headText(text)}`
+    return name === 'subagent' || text === undefined ? verb : `${verb} ${headText(text)}`
   }
 
+  if (name === 'subagent') {
+    const description = asText(record['description'])
+    return description === undefined ? verb : headText(description.replace(/[\u0000-\u001f\u007f-\u009f]/g, ''))
+  }
   // Tools with their own reading order answer before the generic preference.
   const fields = FIELDS[name]?.(record)
   if (fields !== undefined) return `${verb} ${headText(fields)}`
@@ -337,5 +341,6 @@ export const toolTarget = (name: string, args: unknown): string | undefined => {
   if (label === undefined) return undefined
   const verb = toolVerb(name)
   if (label === verb) return undefined
+  if (name === 'subagent') return label
   return label.startsWith(`${verb} `) ? label.slice(verb.length + 1) : label
 }

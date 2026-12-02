@@ -1,10 +1,47 @@
-import { charCells, displayCells, stripAnsi } from './width.ts'
+import { charCells, displayCells, stripAnsi, wrapTokens } from './width.ts'
 
-export type TranscriptLine = string | { user: string }
+export type TranscriptLine =
+  | string
+  | UserLine
+  | { turn: 'body' | 'end'; text: string }
+  | { turn: 'tool'; text: string; ordinal?: number | undefined }
+
+const toolPalette = [
+  '40;118;217', '208;88;11', '0;151;132', '189;50;207', '186;148;0',
+  '98;96;223', '19;151;64', '215;56;88', '0;141;184', '148;66;220',
+  '183;107;0', '0;140;101', '199;49;130', '8;126;189', '185;77;37',
+  '134;79;200', '0;126;79', '204;65;65', '111;145;0', '41;127;166',
+] as const
+
+interface UserLine {
+  user: string
+  start: boolean
+  framed: boolean
+}
+
+const turnInset = (columns: number): number => columns >= 4 ? 2 : 0
+export const turnTextColumns = (columns: number): number => columns - turnInset(columns)
+
+export function chatMark(color: boolean): string {
+  const glyph = '⬡'
+  return color ? `\x1b[97m${glyph}\x1b[0m` : glyph
+}
+
+export function toolMark(ordinal: number | undefined, color: boolean, glyph = '⬢'): string {
+  if (!color) return glyph
+  const rgb = ordinal === undefined ? undefined : toolPalette[(ordinal - 1) % toolPalette.length]
+  return rgb === undefined ? `\x1b[97m${glyph}` : `\x1b[38;2;${rgb}m${glyph}\x1b[97m`
+}
 
 /** The history keeps the user's text so it can be laid out at any width. */
-export function userTranscriptLines(text: string): { user: string }[] {
-  return stripAnsi(text).split(/\r?\n/).map((part, index) => ({ user: `${index === 0 ? '❯ ' : '  '}${part}` }))
+export function userTranscriptLines(text: string, framed = true): UserLine[] {
+  return stripAnsi(text).split(/\r?\n/).map((user, index) => ({ user, start: index === 0, framed }))
+}
+
+export function plainTranscriptLine(line: TranscriptLine): string {
+  if (typeof line === 'string') return line
+  if ('user' in line) return `${line.start ? '❯ ' : '  '}${line.user}`
+  return line.text
 }
 
 /** Wrap one logical transcript line without passing cursor control bytes through. */
@@ -14,37 +51,35 @@ export function wrapTranscriptText(text: string, columns: number): string[] {
   let row = ''
   let style = ''
   let cells = 0
-  let index = 0
-  while (index < text.length) {
-    if (text[index] === '\x1b') {
-      const sgr = /^\x1b\[[0-9;]*m/.exec(text.slice(index))
-      if (sgr !== null) {
-        row += sgr[0]
-        style = sgr[0] === '\x1b[0m' || sgr[0] === '\x1b[m' ? '' : style + sgr[0]
-        index += sgr[0].length
+  const nextRow = (): void => {
+    rows.push(row)
+    row = style
+    cells = 0
+  }
+  const clean = text.replace(/[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\[[0-9;]*m)/g, '')
+  if (!clean.includes('\t') && displayCells(clean) <= limit) return [clean]
+  for (const token of wrapTokens(clean, limit)) {
+    if (cells === limit && token.text === ' ') continue
+    if (cells + token.wordWidth > limit) nextRow()
+    for (const match of token.text.matchAll(/\x1b\[[0-9;]*m|./gsu)) {
+      const char = match[0]
+      if (char.startsWith('\x1b')) {
+        row += char
+        style = char === '\x1b[0m' || char === '\x1b[m' ? '' : style + char
         continue
       }
+      if (char === '\t') {
+        const spaces = Math.min(limit - cells, 4 - (cells % 4))
+        row += ' '.repeat(spaces)
+        cells += spaces
+        continue
+      }
+      const width = charCells(char)
+      if (cells > 0 && cells + width > limit) nextRow()
+      if (width > limit) continue
+      row += char
+      cells += width
     }
-    const code = text.codePointAt(index)!
-    const char = String.fromCodePoint(code)
-    index += char.length
-    // Tabs jump to a physical tab stop, so count and write their spaces here.
-    if (char === '\t') {
-      const spaces = Math.min(limit - cells, 4 - (cells % 4))
-      row += ' '.repeat(Math.max(0, spaces))
-      cells += spaces
-      continue
-    }
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue
-    const width = charCells(char)
-    if (cells > 0 && cells + width > limit) {
-      rows.push(row)
-      row = style
-      cells = 0
-    }
-    if (width > limit) continue
-    row += char
-    cells += width
   }
   if (row.length > 0 || rows.length === 0) rows.push(row)
   return rows
@@ -52,9 +87,34 @@ export function wrapTranscriptText(text: string, columns: number): string[] {
 
 export function layoutTranscriptLine(line: TranscriptLine, columns: number, color: boolean): string[] {
   if (typeof line === 'string') return wrapTranscriptText(line, columns)
-  const rows = wrapTranscriptText(line.user, columns)
+  const inset = turnInset(columns)
+  const white = color ? '\x1b[97m' : ''
+  const mark = color ? `\x1b[38;2;163;230;53m⬡${white}` : '⬡'
+  const rail = inset === 0 ? '' : `${white}│ `
+  const edge = (corner: string): string =>
+    columns >= 7 ? `${white}${corner}─ ${mark} ` : inset > 0 ? `${mark} ` : ''
+  const framedRows = (text: string, leading: string): string[] =>
+    wrapTranscriptText(text, columns - Math.max(inset, displayCells(leading))).map((row, index) =>
+      (index === 0 ? leading : rail) + row,
+    )
+  if ('turn' in line) {
+    if (line.turn === 'end') return framedRows(line.text, edge('└'))
+    if (line.turn === 'tool' && inset > 0) {
+      const marker = /^(?:\x1b\[[0-9;]*m)*([⬡⬢])(?:\x1b\[[0-9;]*m)* /.exec(line.text)
+      if (marker !== null) {
+        return framedRows(line.text.slice(marker[0].length), `${toolMark(line.ordinal, color, marker[1])} `)
+      }
+    }
+    return framedRows(line.text, rail)
+  }
+  const commandInset = columns >= 4 ? 2 : 0
+  const rows = line.framed
+    ? framedRows(line.user, line.start ? edge('┌') : rail)
+    : wrapTranscriptText(line.user, columns - commandInset).map((row, index) =>
+        (commandInset === 0 ? '' : line.start && index === 0 ? '❯ ' : '  ') + row,
+      )
   return color ? rows.map((row) =>
-    `\x1b[48;5;237m${row}${' '.repeat(Math.max(0, columns - displayCells(row)))}\x1b[0m`,
+    `\x1b[48;5;237;97m${row}${' '.repeat(Math.max(0, columns - displayCells(row)))}\x1b[0m`,
   ) : rows
 }
 

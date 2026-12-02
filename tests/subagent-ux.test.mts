@@ -577,14 +577,15 @@ const blockCell = (rendered: string, columns: number): number => {
 // same helper the renderer uses.
 {
   const columns = 20
-  const width = composerTextWidth(columns) // 16
-  const value = 'abcdefghijklmnopqrstuvw' // 23 cells: 16 + 7
+  const width = composerTextWidth(columns)
+  assert.equal(width, 14, 'the prompt marker and its space take two cells')
+  const value = 'abcdefghijklmnopqrstuvw'
   assert.equal(displayCells(value), 23)
   const rows = layoutRows(value, width)
-  assert.equal(rows.length, 2, 'the draft wraps at 16 cells')
-  // Caret at offset 18 -> row 2, column 2.
-  const rendered = rowAt(value, 18, columns)
-  assert.match(stripAnsi(rendered), /^qr/, 'the second row starts at offset 16')
+  assert.equal(rows.length, 2, 'the draft wraps at 14 cells')
+  // Caret at offset 16 -> row 2, column 2.
+  const rendered = rowAt(value, 16, columns)
+  assert.match(stripAnsi(rendered), /^op/, 'the second row starts at offset 14')
   assert.equal(blockCell(rendered, columns), 2, 'the block is two cells into the wrapped row')
   // And the caret exactly at the wrap point is the first cell of the second row.
   assert.equal(blockCell(rowAt(value, width, columns), columns), 0, 'the wrapper puts it at row 2, column 0')

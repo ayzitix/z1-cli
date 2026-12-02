@@ -12,7 +12,7 @@
  * terminal cells, and an emoji is one grapheme made of several units.
  */
 
-import { charCells, displayCells } from './width.ts'
+import { charCells, displayCells, wrapTokens } from './width.ts'
 
 /** One drawn row of the draft: its text and the UTF-16 range it covers. */
 export type DisplayRow = { text: string; start: number; end: number }
@@ -32,17 +32,27 @@ export const layoutRows = (value: string, width: number): DisplayRow[] => {
     let rowText = ''
     let cells = 0
     let charOffset = offset
-    for (const char of line) {
-      const cellsForChar = charCells(char)
-      if (cells > 0 && cells + cellsForChar > limit) {
-        rows.push({ text: rowText, start: rowStart, end: charOffset })
-        rowStart = charOffset
-        rowText = ''
-        cells = 0
+    const nextRow = (): void => {
+      rows.push({ text: rowText, start: rowStart, end: charOffset })
+      rowStart = charOffset
+      rowText = ''
+      cells = 0
+    }
+    for (const token of wrapTokens(line, limit)) {
+      if (cells === limit && token.text === ' ' && charOffset - offset + 1 < line.length) {
+        // The separator is still editable at its source offset, on the row boundary.
+        charOffset += 1
+        nextRow()
+        continue
       }
-      rowText += char
-      cells += cellsForChar
-      charOffset += char.length
+      if (cells + token.wordWidth > limit) nextRow()
+      for (const char of token.text) {
+        const cellsForChar = charCells(char)
+        if (cells > 0 && cells + cellsForChar > limit) nextRow()
+        rowText += char
+        cells += cellsForChar
+        charOffset += char.length
+      }
     }
     rows.push({ text: rowText, start: rowStart, end: charOffset })
     offset = charOffset + (lineIndex < lines.length - 1 ? 1 : 0)
@@ -76,12 +86,10 @@ export const cursorPosition = (
 /**
  * The cells of one draft row that the composer can paint.
  *
- * The box is `│ text │`: two edges and one space each side, so the draft gets
- * `width - 4`. `layout()` and the caret's `vertical()` must wrap at exactly this
- * value - they used to disagree (`width - 2` vs `width - 4`), which put the
- * caret one row and one column off after every wrap.
+ * The box is `│ > text │`. Continuation rows keep the same text column.
+ * The layout and vertical caret movement share this width.
  */
-export const composerTextWidth = (width: number): number => Math.max(1, width - 4)
+export const composerTextWidth = (width: number): number => Math.max(1, width - 6)
 
 /**
  * A draft row split at the caret, for drawing the cursor block.
