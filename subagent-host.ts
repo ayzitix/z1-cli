@@ -7,7 +7,7 @@
  *
  * - one stable host per runtime, so the package's default child budget is a
  *   session limit even though the delegation tool is rebuilt for every turn;
- * - the raw module inventory plus the `/tools` ceiling, never the host-composed
+ * - the installed inventory plus the `/tools` ceiling, excluding the
  *   `subagent` tool itself (a child cannot be granted delegation);
  * - child node and module approvals are `deny` (`@z1/subagent` has no parent
  *   delegation prompt in v1, so the host does not ask for one);
@@ -42,6 +42,9 @@ import type {
   ToolService,
 } from './sdk.ts'
 import type { ToolSnapshot } from './tool-state.ts'
+import { BrowserSession, browserToolSchemas } from './browser.ts'
+import { windowToolSchemas, withWindowScreenshot } from './images.ts'
+import { rebootSchema, withReboot } from './reboot.ts'
 
 /** The parts of the bootstrap runtime the delegation host needs. */
 export type SubagentRuntime = Pick<Runtime, 'beginRun' | 'journal'>
@@ -71,17 +74,15 @@ export function subagentHost(runtime: SubagentRuntime): SubagentHost {
 }
 
 /**
- * The package's grant context: installed module tools answer "does it exist?"
- * and the `/tools`-enabled subset is the ceiling. The host-composed `subagent`
- * schema is deliberately absent from both, matching the package contract that
- * delegation is not a grantable child tool.
+ * Installed callable tools and the `/tools` ceiling. The delegation tool is
+ * reserved for the parent because the SDK supports a single delegation level.
  */
 export function subagentInventory(snapshot: ToolSnapshot): SubagentInventory {
-  const installed = snapshot.moduleSchemas
-  const moduleNames = new Set(installed.map((schema) => schema.name))
   return {
-    installed,
-    enabled: snapshot.enabledSchemas.filter((schema) => moduleNames.has(schema.name)),
+    installed: snapshot.records.flatMap(record =>
+      record.installed && record.schema !== undefined && record.name !== SUBAGENT_TOOL_NAME ? [record.schema] : [],
+    ),
+    enabled: snapshot.enabledSchemas.filter(schema => schema.name !== SUBAGENT_TOOL_NAME),
   }
 }
 
@@ -99,6 +100,9 @@ export interface ComposeSubagentOptions {
   readonly snapshot: ToolSnapshot
   /** `ToolStore.guardCall()`: live policy for every child tool call. */
   readonly guardCall: SubagentCallGuard
+  readonly workspace?: string
+  readonly vision?: boolean
+  readonly confirmReboot?: (reason: string) => Promise<boolean>
   /**
    * The parent turn's `AbortController.signal`. Aborting it (Ctrl-C, Escape)
    * cancels that turn's child as a `cancelled` run instead of letting it run
@@ -195,6 +199,11 @@ export async function composeSubagentService(
   if (hasSubagentCollision(options.snapshot)) return options.parent
 
   const inventory = subagentInventory(options.snapshot)
+  const launchTools = [
+    ...windowToolSchemas,
+    ...browserToolSchemas,
+    ...(options.confirmReboot === undefined ? [] : [rebootSchema]),
+  ].filter(schema => inventory.enabled.some(available => available.name === schema.name))
   // Calls of one turn can overlap (the parent may delegate twice), and the
   // package allocates each run id inside its own `call`. `onEvent` fires
   // synchronously within that call, so a FIFO of the descriptions handed to
@@ -250,6 +259,38 @@ export async function composeSubagentService(
     model: options.model,
     host: subagentHost(options.runtime),
     inventory,
+    prepareRun: (run, signal) => {
+      if (launchTools.length === 0) return run
+      const workspace = options.workspace ?? process.cwd()
+      const browser = browserToolSchemas.some(schema => launchTools.includes(schema))
+        ? new BrowserSession(workspace) : undefined
+      const capabilities = { artifacts: run.services.artifacts, signal, vision: options.vision ?? false }
+      const inner = run.services.tools
+      const listed: ToolService = {
+        ...inner,
+        async list() {
+          const schemas = await inner.list()
+          return [...schemas, ...launchTools.filter(tool => !schemas.some(schema => schema.name === tool.name))]
+        },
+      }
+      const screenshot = withWindowScreenshot({
+        ...capabilities,
+        inner: listed,
+        workspace,
+        enabled: windowToolSchemas.some(schema => launchTools.includes(schema)),
+      })
+      const interactive = browser?.withTools(screenshot, capabilities) ?? screenshot
+      const services = withReboot(interactive, run.services.llm,
+        launchTools.includes(rebootSchema) ? options.confirmReboot : undefined)
+      return {
+        registry: run.registry,
+        services: { ...run.services, ...services },
+        async dispose() {
+          try { await browser?.close() }
+          finally { await run.dispose() }
+        },
+      }
+    },
     depth: 0,
     // The child stops at 75% of this window and reports instead of running into
     // a provider failure. The session's own window is the best number the CLI

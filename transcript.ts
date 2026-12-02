@@ -3,7 +3,7 @@ import { charCells, displayCells, stripAnsi, wrapTokens } from './width.ts'
 export type TranscriptLine =
   | string
   | UserLine
-  | { turn: 'body' | 'end'; text: string }
+  | { turn: 'start' | 'body' | 'activity' | 'end'; text: string }
   | { turn: 'tool'; text: string; ordinal?: number | undefined }
 
 const toolPalette = [
@@ -21,6 +21,7 @@ interface UserLine {
 
 const turnInset = (columns: number): number => columns >= 4 ? 2 : 0
 export const turnTextColumns = (columns: number): number => columns - turnInset(columns)
+export const activityTextColumns = (columns: number): number => columns >= 6 ? columns - 3 : turnTextColumns(columns)
 
 export function chatMark(color: boolean): string {
   const glyph = '⬡'
@@ -98,6 +99,10 @@ export function layoutTranscriptLine(line: TranscriptLine, columns: number, colo
       (index === 0 ? leading : rail) + row,
     )
   if ('turn' in line) {
+    if (line.turn === 'start') return framedRows(line.text, edge('┌'))
+    if (line.turn === 'activity') {
+      return framedRows(line.text, columns >= 6 ? `${white}└─ ` : inset > 0 ? `${white}└ ` : '')
+    }
     if (line.turn === 'end') return framedRows(line.text, edge('└'))
     if (line.turn === 'tool' && inset > 0) {
       const marker = /^(?:\x1b\[[0-9;]*m)*([⬡⬢])(?:\x1b\[[0-9;]*m)* /.exec(line.text)

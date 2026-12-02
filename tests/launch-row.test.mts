@@ -11,7 +11,7 @@ assert.match(source, /if \(handOff && autoDeliveryEnabled\) \{[\s\S]*?handle\.se
 assert.match(source, /progress\.stream\([\s\S]{0,20}acknowledgement/)
 assert.match(source, /next\.push\(\{ role: 'assistant', content: acknowledgement \}\)/)
 assert.match(source, /deliveryMessage\(deliveredBlock\(/)
-assert.match(source, /if \(isDeliveryMessage\(message\.content\)\) continue/)
+assert.match(source, /if \(isDeliveryMessage\(message\.content\)\) \{[\s\S]*?tail\.startTurn\(AUTO_DELIVERY_ROW\)[\s\S]*?continue/)
 assert.doesNotMatch(source, /deliveredLines\(/)
 
 console.log('PASS: launch-row (main model acknowledges successful launch, reports are internal)')

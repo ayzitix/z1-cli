@@ -73,7 +73,7 @@ import type { WebStatus } from './web-service.ts'
 import { restArguments, splitCommandAndPrompt, splitUnknownCommand } from './input.ts'
 import { clip, displayCells, fit, stripAnsi } from './width.ts'
 import {
-  changedTerminalRows, chatMark, layoutTranscriptLine, plainTranscriptLine, toolMark, turnTextColumns,
+  activityTextColumns, changedTerminalRows, chatMark, layoutTranscriptLine, plainTranscriptLine, toolMark, turnTextColumns,
   userTranscriptLines, wrapTranscriptText, type TranscriptLine,
 } from './transcript.ts'
 import {
@@ -298,6 +298,7 @@ interface Tail {
   print(line: string): void
   /** Commit a user message whose band follows the transcript width. */
   printUser(text: string, opensTurn?: boolean): void
+  startTurn(text: string): void
   printTool(text: string, ordinal?: number, toolName?: string): void
   endTurn(text?: string): void
   readonly turnOpen: boolean
@@ -2171,10 +2172,11 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   let nativeTrayLines: string[] = []
 
   const activityLines = (columns: number): string[] => {
-    const width = turnOpen ? turnTextColumns(columns) : columns
-    return (activityText ?? '').split('\n').flatMap((line) =>
-      layoutTranscriptLine(turnLine(clip(line, width)), columns, colorEnabled),
-    )
+    return (activityText ?? '').split('\n').flatMap((line, index) => {
+      if (!turnOpen || index > 0) return [clip(line, columns)]
+      const text = clip(line, activityTextColumns(columns))
+      return layoutTranscriptLine({ turn: 'activity', text }, columns, colorEnabled)
+    })
   }
 
   /** Banner + committed rows + open streamed line + spinner, wrapped. */
@@ -2589,6 +2591,17 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     print(!live && start ? `${bold('⬢')} ${text}` : text)
   }
 
+  const startTurn = (text: string): void => {
+    if (!live) {
+      print(text)
+      return
+    }
+    breakLine()
+    turnOpen = true
+    writeRows([{ turn: 'start', text }], true)
+    paint()
+  }
+
   const printTool = (text: string, ordinal?: number, toolName?: string): void => {
     needsSubagentGap ||= toolName === SUBAGENT_TOOL_NAME
     if (!turnOpen) {
@@ -2880,6 +2893,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     stream,
     print,
     printUser,
+    startTurn,
     printTool,
     printAssistant,
     endTurn,
@@ -2964,10 +2978,11 @@ interface Progress {
  * cannot forge a system or tool message through it.
  */
 const deliveryMessage = (body: string): ChatMessage => ({ role: 'user', content: body })
-const isDeliveryMessage = (text: string): boolean =>
+const isAutoDeliveryPrompt = (text: string): boolean =>
   text === AUTO_DELIVERY_PROMPT ||
-  text === AUTO_DELIVERY_PROMPT.replace('subagents that are', 'children that are') ||
-  text.startsWith(SUBAGENT_OUTPUT_PREAMBLE + '\ndelivered: background · ')
+  text === AUTO_DELIVERY_PROMPT.replace('subagents that are', 'children that are')
+const isDeliveryMessage = (text: string): boolean =>
+  isAutoDeliveryPrompt(text) || text.startsWith(SUBAGENT_OUTPUT_PREAMBLE + '\ndelivered: background · ')
 
 /**
  * Take every settled background child that has not been delivered yet, oldest
@@ -4101,7 +4116,7 @@ const runTurn = async (
   const controller = new AbortController()
 
   // The delegation tool is rebuilt every turn with a trustworthy snapshot:
-  // the ceiling is the `/tools`-enabled module set, child approvals are deny,
+  // the ceiling is the `/tools`-enabled set, child module approvals are deny,
   // and the call-only guard re-reads the overlay per child tool call. The
   // parent `guard` stays outermost so `/tools off subagent` also revokes the
   // composite name before a child can start.
@@ -4125,6 +4140,9 @@ const runTurn = async (
         parent: handle.services.tools,
         snapshot,
         guardCall,
+        workspace: options.cwd ?? process.cwd(),
+        vision,
+        ...(options.confirmReboot === undefined ? {} : { confirmReboot: options.confirmReboot }),
         signal: controller.signal,
         contextWindow,
         ...(agents === undefined
@@ -5314,7 +5332,14 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     const subagentCalls = new Set<string>()
     for (const message of session.messages) {
       if (message.role === 'user') {
-        if (isDeliveryMessage(message.content)) continue
+        if (isDeliveryMessage(message.content)) {
+          if (isAutoDeliveryPrompt(message.content)) {
+            tail.endTurn()
+            tail.startTurn(AUTO_DELIVERY_ROW)
+            say('')
+          }
+          continue
+        }
         tail.endTurn()
         tail.printUser(message.content, true)
       } else if (message.role === 'assistant') {
@@ -5716,6 +5741,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         if (closed || signal?.aborted) return false
         const answer = response.trim().toLowerCase()
         restart = ['y', 'yes', 'т', 'так'].includes(answer)
+        if (restart && !turnActive) deliverLine('')
         return restart
       }
     : undefined
@@ -6876,12 +6902,16 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           break
         }
       }
+      if (restart) {
+        await cancelChildrenForExit()
+        break
+      }
       line = line.trim()
       if (line.length === 0 && images.length === 0) continue
 
       // 2b: the session woke itself because a background child settled. The
-      // report is the turn's seed (printed by `runTurn` as a marked block), so
-      // there is no user row and no command dispatch: this is not user input.
+      // report is supplied privately in the turn's seed. The heading opens a
+      // frame for the main agent's response without inventing a user message.
       const autoDelivery = line === AUTO_DELIVERY_LINE
       if (autoDelivery) {
         autoDeliveryQueued = false
@@ -6895,10 +6925,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         // turn during shutdown: the `closed` guard in `settleSignal` only stops
         // new wakes, and this one is already in the queue.
         if (closed) break
-        // The session is speaking, not the user: one green row says so, where a
-        // typed prompt gets the grey bar. The report itself follows from the
-        // turn's seed, marked as subagent output.
-        say(green(AUTO_DELIVERY_ROW))
+        tail.startTurn(AUTO_DELIVERY_ROW)
         say('')
       } else if ((composer !== undefined && line.startsWith('/')) || (!tail.live && rl?.terminal !== true)) {
         tail.printUser(line)

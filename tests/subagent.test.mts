@@ -123,8 +123,8 @@ const parentService = (schemas: readonly ReturnType<typeof schema>[]) => {
 assert.equal(subagentToolSchema.name, SUBAGENT_TOOL_NAME)
 assert.equal(SUBAGENT_TOOL_NAME, 'subagent')
 const parameters = subagentToolSchema.parameters as Record<string, any>
-assert.deepEqual(parameters['required'], ['description', 'prompt', 'tools'])
-assert.deepEqual(parameters['properties']['tools']['required'], ['enable'])
+assert.deepEqual(parameters['required'], ['description', 'prompt'])
+assert.equal(parameters['properties']['tools']['required'], undefined)
 
 const raw = [schema('read'), schema('shell')]
 const store = new ToolState(() => Promise.resolve(raw), [subagentToolSchema])

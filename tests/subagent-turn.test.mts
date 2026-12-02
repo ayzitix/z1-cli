@@ -175,6 +175,7 @@ const service = await composeSubagentService({
     },
   },
   snapshot: {
+    records: [{ name: 'read', installed: true, schema: schema('read') }],
     enabled: [{ name: 'read', state: 'enabled' as const }],
     enabledSchemas: [schema('read'), subagentToolSchema],
     moduleSchemas: [schema('read')],

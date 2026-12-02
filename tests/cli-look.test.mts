@@ -103,6 +103,11 @@ assert.equal(shortError('  exit   1  '), 'exit 1', 'runs of whitespace collapse'
   assert.deepEqual(layoutTranscriptLine({ turn: 'tool', text: '⬡ Read notes' }, 8, false), ['⬡ Read ', '│ notes'])
   assert.deepEqual(layoutTranscriptLine({ turn: 'body', text: '⬢ A quote' }, 20, false), ['│ ⬢ A quote'])
   const ending = layoutTranscriptLine({ turn: 'end', text: 'done · 1s' }, 20, true)
+  const report = layoutTranscriptLine({ turn: 'start', text: 'subagent finished · reporting back' }, 60, true)
+  const working = layoutTranscriptLine({ turn: 'activity', text: '∴ working · 29s' }, 60, true)
+  assert.deepEqual(working.map(stripAnsi), ['└─ ∴ working · 29s'])
+  assert.deepEqual(report.map(stripAnsi), ['┌─ ⬡ subagent finished · reporting back'])
+  assert.ok(!report[0]!.includes('\x1b[48;'))
   assert.deepEqual(ending.map(stripAnsi), ['└─ ⬡ done · 1s'])
   assert.match(ending[0]!, /^\x1b\[97m└─ \x1b\[38;2;163;230;53m⬡\x1b\[97m /)
 }
