@@ -131,6 +131,23 @@ such as `cmd /c start` and PowerShell `Start-Process`.
 
 [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 
+### Browser Navigator
+
+`browser.navigator` is Z1's embedded Obscura engine for public websites. It runs
+headless with a fresh, in-memory profile and communicates with Z1 over local
+process pipes. It uses no MCP server, extension, or existing browser profile.
+
+Start with `open` and an HTTP(S) URL, then call `snapshot` to get page text and
+element selectors. Use `click`, `fill`, or `select` with a unique CSS selector.
+`close` clears the browser session. Each chat and subagent has its own session.
+Use `browser.use` for local previews or visible browser windows. If a website
+requires manual sign-in or verification, Z1 can share the URL and the step
+that needs your attention.
+
+Build the engine once from the CLI checkout with `npm run build:obscura`.
+See the [native build instructions](native/obscura/README.z1.md) for toolchain
+requirements and source provenance.
+
 In the default fullscreen chat on Windows, drag over transcript text and
 release the mouse button to copy it to the clipboard. The selection includes
 user and assistant message text. The input box briefly confirms the copy.

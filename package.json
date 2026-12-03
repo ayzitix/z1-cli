@@ -4,6 +4,9 @@
   "type": "module",
   "description": "Local terminal UI for the z1 graph agent",
   "license": "MIT",
+  "scripts": {
+    "build:obscura": "cargo build --locked --release --manifest-path native/obscura/Cargo.toml -p z1-obscura"
+  },
   "dependencies": {
     "@playwright/mcp": "0.0.86"
   }

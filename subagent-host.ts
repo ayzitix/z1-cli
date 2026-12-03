@@ -46,6 +46,7 @@ import type {
 } from './sdk.ts'
 import type { ToolSchema, ToolSnapshot } from './tool-state.ts'
 import { BrowserSession, browserToolSchemas } from './browser.ts'
+import { ObscuraSession, navigatorSchema } from './browser-navigator.ts'
 import { windowToolSchemas, withWindowScreenshot } from './images.ts'
 import { rebootSchema, withReboot } from './reboot.ts'
 
@@ -215,6 +216,7 @@ export async function composeSubagentService(
   const launchTools = [
     ...windowToolSchemas,
     ...browserToolSchemas,
+    navigatorSchema,
     ...(options.confirmReboot === undefined ? [] : [rebootSchema]),
   ].filter(schema => inventory.enabled.some(available => available.name === schema.name))
   // Calls of one turn can overlap (the parent may delegate twice), and the
@@ -284,6 +286,7 @@ export async function composeSubagentService(
       const workspace = options.workspace ?? process.cwd()
       const browser = browserToolSchemas.some(schema => launchTools.includes(schema))
         ? new BrowserSession(workspace) : undefined
+      const obscura = launchTools.includes(navigatorSchema) ? new ObscuraSession() : undefined
       const capabilities = { artifacts: run.services.artifacts, signal, vision: options.vision ?? false }
       const inner = run.services.tools
       const listed: ToolService = {
@@ -300,13 +303,13 @@ export async function composeSubagentService(
         enabled: windowToolSchemas.some(schema => launchTools.includes(schema)),
       })
       const interactive = browser?.withTools(screenshot, capabilities) ?? screenshot
-      const services = withReboot(interactive, run.services.llm,
+      const services = withReboot(obscura?.withTools(interactive, signal) ?? interactive, run.services.llm,
         launchTools.includes(rebootSchema) ? options.confirmReboot : undefined, options.isRestarting)
       return {
         registry: run.registry,
         services: { ...run.services, ...services },
         async dispose() {
-          try { await browser?.close() }
+          try { await Promise.all([browser?.close(), obscura?.close()]) }
           finally { await run.dispose() }
         },
       }

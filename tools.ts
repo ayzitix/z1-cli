@@ -12,6 +12,7 @@ import { ToolState as ToolStore } from './tool-state.ts'
 import { listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
 import { windowToolSchemas } from './images.ts'
 import { browserToolSchemas } from './browser.ts'
+import { navigatorSchema } from './browser-navigator.ts'
 import { rebootSchema } from './reboot.ts'
 
 const main = async (): Promise<void> => {
@@ -27,7 +28,7 @@ const main = async (): Promise<void> => {
     try {
       const store = new ToolStore(
         () => handle.services.tools.list(),
-        [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, rebootSchema],
+        [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema, rebootSchema],
         () => listWorkspaceSkills(config.cwd),
       )
       const snapshot = await store.reload()

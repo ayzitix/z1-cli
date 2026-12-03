@@ -4,6 +4,8 @@ import { writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BrowserSession, browserToolSchemas, parseBrowserCommand } from '../browser.ts'
+import { ObscuraSession, navigatorSchema } from '../browser-navigator.ts'
+import { subagentInventory } from '../subagent-host.ts'
 import { ToolState } from '../tool-state.ts'
 
 const url = 'http://127.0.0.1:8756/preview?city=Kyiv&mode=full#report'
@@ -38,3 +40,17 @@ writeFileSync(preference, JSON.stringify({ schemaVersion: 1, tools: { 'browser.o
 await tools.reload()
 assert.ok((await guarded.list()).every(tool => tool.name !== 'browser.use'))
 await browser.close()
+
+const navigator = new ObscuraSession()
+const navigatorTools = navigator.withTools(inner, new AbortController().signal)
+assert.equal(navigatorSchema.name, 'browser.navigator')
+assert.match(navigatorSchema.description, /Obscura/)
+assert.equal(await navigatorTools.call('browser.obscura', {}), 'delegated')
+await assert.rejects(navigatorTools.call(navigatorSchema.name, { action: 'connect' }), /requires one of/)
+await assert.rejects(navigatorTools.call(navigatorSchema.name, { action: 'open', url: 'file:///private' }), /HTTP/)
+await assert.rejects(navigatorTools.call(navigatorSchema.name, { action: 'snapshot' }), /open first/)
+assert.deepEqual(await navigatorTools.call(navigatorSchema.name, { action: 'close' }), { closed: true })
+
+const parentInventory = new ToolState(() => inner.list(), [navigatorSchema])
+await parentInventory.reload()
+assert.equal(subagentInventory(parentInventory.current).enabled.some(schema => schema.name === navigatorSchema.name), true)

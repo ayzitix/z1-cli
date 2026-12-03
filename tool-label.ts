@@ -55,6 +55,7 @@ const VERBS: Readonly<Record<string, string>> = {
   'web.fetch': 'Fetch',
   'web.status': 'Web status',
   'browser.use': 'Browser',
+  'browser.navigator': 'Browser Navigator',
   'social.search': 'Social media search',
   'research.sources': 'Social media search',
   'stack.search': 'Stack search',
@@ -183,6 +184,11 @@ const COMMAND_KEYS = ['command', 'cmd'] as const
 const FIELDS: Readonly<Record<string, (record: Record<string, unknown>) => string | undefined>> = {
   'social.search': (record) => joinArgs(['source', 'input'].map((key) => asText(record[key]) ?? '')),
   'browser.use': (record) => {
+    const action = asText(record['action'])
+    const url = asText(record['url'])
+    return action === undefined || url === undefined ? action : `${action} ${url}`
+  },
+  'browser.navigator': (record) => {
     const action = asText(record['action'])
     const url = asText(record['url'])
     return action === undefined || url === undefined ? action : `${action} ${url}`

@@ -93,6 +93,7 @@ import { ToolState as ToolStore } from './tool-state.ts'
 import { activeSkillText, listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
 import { checkDraftImages, readAttachment, readClipboard, storeDraftImage, windowToolSchemas, withWindowScreenshot } from './images.ts'
 import { BrowserSession, browserToolSchemas } from './browser.ts'
+import { ObscuraSession, navigatorSchema } from './browser-navigator.ts'
 import type { DraftImage } from './images.ts'
 import { composeSubagentService, sessionSubagentToolSchema } from './subagent-host.ts'
 import { notifyLauncher, REBOOT_CONTINUATION_PROMPT, REBOOT_CONTINUATION_ROW, rebootSchema, withReboot } from './reboot.ts'
@@ -4165,6 +4166,7 @@ const runTurn = async (
     isRestarting?: () => boolean
     toolInstall?: ToolInstallSession
     browser: BrowserSession
+    obscura: ObscuraSession
   },
 ): Promise<TurnResult> => {
   const maxSteps = options.maxSteps ?? stepLimit(process.env['Z1_MAX_STEPS'])
@@ -4191,7 +4193,7 @@ const runTurn = async (
     options.toolState ??
     new ToolStore(
       () => handle.services.tools.list(),
-      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
       () => listWorkspaceSkills(options.cwd ?? process.cwd()),
     )
   const snapshot = await tools.reload(() => handle.services.tools.list())
@@ -4330,9 +4332,10 @@ const runTurn = async (
     vision,
     signal: controller.signal,
   })
-  const interactiveTools = options.browser.withTools(windowTools, {
+  const browserCall = {
     signal: controller.signal, artifacts: handle.services.artifacts, vision,
-  })
+  }
+  const interactiveTools = options.obscura.withTools(options.browser.withTools(windowTools, browserCall), controller.signal)
   const reboot = withReboot(interactiveTools, handle.services.llm, options.confirmReboot, options.isRestarting)
   const serviceTools = tools.guard(reboot.tools)
 
@@ -4843,10 +4846,11 @@ const oneShot = async (
   // reported instead of silently hanging the run.
   const handle = await runtime.beginRun({ approval: quietApproval(progress), model, skills: emptySkillSurface() })
   const browser = new BrowserSession(config.cwd)
+  const obscura = new ObscuraSession()
   try {
     const toolState = new ToolStore(
       () => handle.services.tools.list(),
-      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas],
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema],
       () => listWorkspaceSkills(config.cwd),
     )
     if (split !== undefined) {
@@ -4872,6 +4876,7 @@ const oneShot = async (
       images,
       cwd: config.cwd,
       browser,
+      obscura,
       sessionRoot: probableSessionRoot(config.cwd),
       agents,
     })
@@ -4892,7 +4897,7 @@ const oneShot = async (
     return outcome.status === 'completed' ? 0 : 1
   } finally {
     try {
-      await browser.close()
+      await Promise.all([browser.close(), obscura.close()])
     } finally {
       await handle.dispose()
       await runtime.close()
@@ -5024,6 +5029,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   let modelPinned = explicitModel !== undefined && explicitModel.trim().length > 0
   const config = loadRuntimeConfig({ cwd: process.cwd(), env: process.env, overrides: { live: true } })
   const browser = new BrowserSession(config.cwd)
+  const obscura = new ObscuraSession()
   const runtime = await createRuntime(config)
   // This session's delegated children, for `/agents`. In memory on purpose:
   // the registry is read-side, and `RunRecord.parentRunId` is fork lineage
@@ -5074,7 +5080,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   }
   const tools = new ToolStore(
     probeTools,
-    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
+    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema, ...(canConfirmReboot ? [rebootSchema] : [])],
     () => listWorkspaceSkills(config.cwd),
   )
   const toolOrdinal = (name: string): number | undefined => {
@@ -5112,6 +5118,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   const say = (line = ''): void => tail.print(line)
   const resetBrowser = (): void => {
     void browser.close().catch((error: unknown) => say(red(`browser · ${error instanceof Error ? error.message : String(error)}`)))
+    void obscura.close()
   }
   // Same startup reaper as `--once`: rows from a dead process are `failed`,
   // rows this or another live process started after `processStart` are left
@@ -5205,6 +5212,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
    * because the conversation is still here, in `history`.
    */
   const forgetLiveConversation = (): void => {
+    void obscura.close()
     currentSession = undefined
     history = []
     lastContext = undefined
@@ -5601,6 +5609,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       })
     } catch (error) {
       if (error instanceof SessionClearedError) {
+        void obscura.close()
         // The transcript's generation moved on while this turn ran, so it was
         // cleared elsewhere: another z1 process on this repository, or a
         // hand-edited file. (`/clear` here cannot be it — a turn owns the
@@ -5666,6 +5675,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     // and `history` already holds it, so the conversation continues in memory
     // under a fresh session on the next prompt rather than being thrown away.
     // The saved bytes stay on disk untouched.
+    void obscura.close()
     currentSession = undefined
     say(red('session · saved this turn, but the session can no longer be read'))
     say(
@@ -7238,6 +7248,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           toolState: tools,
           cwd: config.cwd,
           browser,
+          obscura,
           // The store may have failed to open: the section then names `.z1/`
           // only, instead of a transcript directory this process never saw.
           sessionRoot: sessions?.root,
@@ -7327,7 +7338,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     restoreTerminal()
     if (diagnosticBuffer.length > 0) stderrWrite(diagnosticBuffer)
     try {
-      await browser.close()
+      await Promise.all([browser.close(), obscura.close()])
     } finally {
       await runtime.close()
     }
