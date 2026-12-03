@@ -131,6 +131,10 @@ such as `cmd /c start` and PowerShell `Start-Process`.
 
 [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 
+In the default fullscreen chat on Windows, drag over transcript text and
+release the mouse button to copy it to the clipboard. The selection includes
+user and assistant message text. The input box briefly confirms the copy.
+
 ## Images on Windows
 
 Copy an image or one image file, press **Ctrl+V** in the Z1 composer, then
@@ -187,11 +191,20 @@ context is capped at 32 KiB.
 
 ## Tools from z2q
 
-`tool.create` builds a tool proposal; installing one is a person's step, and the
-command it prints (`z1 tool install <proposalDir>`) is the one that works: `z1`
-finds the z2q checkout the same way `tool.create` does — `Z1_TOOL_SDK_PATH`,
-then a sibling `../z1-tool-sdk`, then `./z1-tool-sdk` — and runs its CLI, so
-`z1-tool` never has to be on `PATH`.
+`tool.create` reviews and builds a proposal. In an interactive Z1 chat, the
+agent can pass its proposal ID to `tool.install`. The terminal shows the tool
+version and requested permissions. Press **y** to install the approved build
+and automatically restart Z1. The launcher reopens the saved chat and resumes
+the task from the conversation and tool results. Press **n** or **Esc** to decline.
+
+When calling `tool.create`, describe the new tool's arguments, defaults and
+expected JSON in `purpose`. Pass each sample as the argument object the tool will
+receive, such as `"examples": [{}, {"format": "unix"}]` for a clock. The creator
+also gives the model writing the code a runnable template and QuickJS API notes.
+
+The manual `z1 tool install <proposalDir>` command is also available. Z1 finds
+the z2q checkout via `Z1_TOOL_SDK_PATH`, a sibling `../z1-tool-sdk`, or
+`./z1-tool-sdk`.
 
 ```bash
 z1 tool --help
@@ -201,10 +214,10 @@ z1 tool run examples/find-todos --args '{"glob":"**/*.ts"}' --workspace .
 z1 tool install .z2q/proposals/tool.find-todos-1-1795640390307
 ```
 
-A proposal is untrusted content: it is model-written source that passed a static
-review and a sandboxed smoke test. Read its capability lines (what it may read,
-write, run, fetch from the network, which environment variables it may see)
-before installing.
+Z1 smoke-tests proposals that request zero filesystem, process, network, or
+environment permissions. Proposals that ask for any of those permissions get
+static review and a build, and the confirmation screen identifies that runtime
+samples were skipped.
 
 ## Subagents
 
@@ -307,11 +320,9 @@ repo.
   executable; z1 writes the `pwd` shim and skips the tarball's Apache template
   symlink automatically.
 - **Tool control**: `/tools` opens a picker over the composer, styled like the
-  slash menu: `↑`/`↓` select, `Enter` toggles `on`/`off` (and restores a deleted
-  tool), `Delete` (or `Backspace`) asks before tombstoning, `Esc` closes. The
-  picker shows live counts and descriptions. `off` and `delete` hide a tool from
-  the model and make the guard reject a hallucinated call; `on` and `restore`
-  bring it back. The choice is written atomically to `~/.config/z1/tools.json`
+  slash menu. Use `↑`/`↓` to select, `Enter` to toggle availability, `Delete`
+  to request uninstall, and `Esc` to close. Disabling a tool saves a preference
+  in `~/.config/z1/tools.json`
   and shared by every session. The footer shows `tools <enabled>/<installed>`,
   or `?` when the inventory could not be read.
   Pipes and `Z1_TRAY=off` keep a numbered text list instead of the picker.
@@ -346,9 +357,10 @@ repo.
 
 ## Sessions
 
-`/reboot` restarts the console and reopens its current saved session. In a
-terminal, the agent can request the same restart with `reboot`, provide its
-reason, and wait for your confirmation. A denied request leaves Z1 running.
+`/reboot` restarts the console and reopens the saved session at the input prompt.
+When the agent requests a restart with `reboot`, the terminal shows its reason
+and asks for confirmation. After an approved restart, the agent continues
+from the saved conversation and tool results. A denied request leaves Z1 running.
 
 The transcript lives with the project:
 
@@ -411,20 +423,21 @@ selecting the same session is still a no-op.
 - `z1-cli` is a workspace tool, not a published package: it loads the built
   `z1-sdk` checkout and is relocatable through `Z1_SDK_REPO`, but it is not
   installable from npm.
-- `delete` in `/tools` is a tombstone, not an uninstall: the module still ships
-  the tool and one module can own many tools, so removing code would break the
-  others. `/tools restore` clears it.
+- `delete` in `/tools` uninstalls all confirmed versions of a tool in the
+  workspace's `.z2q/tools` directory. The original proposal can be used to
+  reinstall it. Use `off` to hide a tool from the agent, including tools supplied
+  by shared modules. `/tools restore` still clears older tombstones.
 - Tool policy is enforced by this CLI's tool service. `z1 run`, the HTTP server,
   Studio and other hosts do not read `~/.config/z1/tools.json`, so the same
   disabled tool can still be reached there.
 - Tool names are global. Two modules exposing the same name share one
-  `on`/`off`/`delete` decision.
+  `on`/`off` decision.
 - Tool preferences are a whole-file atomic replace: two sessions writing at the
   same instant keep the last write. The next command re-reads the file, so
   ordinary sequential edits in two windows do merge.
 - A corrupt preferences file is reported and repaired by `/tools reset`. Until
   then this process keeps the last policy it read successfully (or enables
-  everything on a fresh start), and an `on`/`off`/`delete` is refused instead of
+  everything on a fresh start), and an `on`/`off` change is refused instead of
   being merged onto that fallback: merging would replace the file and silently
   wipe the decisions it still held.
 - Disabling every tool leaves the model request without a `tools` array. Some
@@ -463,7 +476,7 @@ selecting the same session is still a no-op.
 /model <p/m>       switch model
 /tools             interactive picker: ↑↓, Enter toggle, Delete remove, Esc close
 /tools off <n|name|all>  hide a tool (or all) from the agent
-/tools delete <n|name>   hide it and keep a restorable tombstone
+/tools delete <n|name>   confirm and uninstall a workspace tool
 /tools on <n|name|all>   enable a tool (also restores a tombstone)
 /tools restore <n|name|all>  clear a tombstone
 /tools reset             clear every tool preference

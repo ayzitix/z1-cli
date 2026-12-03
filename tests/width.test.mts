@@ -9,7 +9,9 @@
  */
 import assert from 'node:assert/strict'
 
-import { charCells, clip, displayCells, fit } from '../width.ts'
+import { charCells, clip, displayCells, fit, splitCellRange } from '../width.ts'
+
+assert.deepEqual(splitCellRange('A\x1b[31m界\x1b[0me\u0301Z', 2, 4), ['A', '界e\u0301', 'Z'])
 
 /** Reject a high surrogate at the end or a low surrogate with no high before it. */
 const loneSurrogate = (text: string): boolean => {

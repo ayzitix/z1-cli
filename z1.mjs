@@ -111,8 +111,12 @@ function launch(restart) {
   // Only the launcher's IPC can carry the reopen request to a fresh console.
   delete env.Z1_REOPEN_SESSION
   delete env.Z1_REOPEN_MODEL
+  delete env.Z1_RESUME_RUN
+  delete env.Z1_RESUME_REQUESTED
   if (restart?.sessionId !== undefined) env.Z1_REOPEN_SESSION = restart.sessionId
   if (restart?.model !== undefined) env.Z1_REOPEN_MODEL = restart.model
+  if (restart?.resumeRunId !== undefined) env.Z1_RESUME_RUN = restart.resumeRunId
+  if (restart?.resumeRequested === true) env.Z1_RESUME_REQUESTED = '1'
   const argv = interactive
     ? ['--import', pathToFileURL(join(dirname(tsx), 'loader.mjs')).href, entry, ...pass]
     : nodeEntry === undefined ? [tsx, '--tsconfig', runtimeConfig, entry, ...pass] : [nodeEntry, ...pass]

@@ -23,14 +23,15 @@ import {
   checkImageParts,
   createRuntime,
   createSessionStore,
+  createToolInstallSession,
   emptySkillSurface,
   findRepoRoot,
   graphDigest,
   isVisionModel,
   MAX_IMAGES_PER_TURN,
   loadRuntimeConfig,
+  loadZ2q,
   runGraph,
-  subagentToolSchema,
   visionRefusal,
 } from './sdk.ts'
 import type {
@@ -45,6 +46,7 @@ import type {
   Session,
   SessionStore,
   SessionSummary,
+  ToolInstallSession,
 } from './sdk.ts'
 
 import { ownStateText } from './workspace-state.ts'
@@ -71,10 +73,11 @@ import { mathScript, terminalMath, textColor } from './rich-text.ts'
 import { ensureWebSearch, stopWebSearch, webSearchStatus } from './web-service.ts'
 import type { WebStatus } from './web-service.ts'
 import { restArguments, splitCommandAndPrompt, splitUnknownCommand } from './input.ts'
-import { clip, displayCells, fit, stripAnsi } from './width.ts'
+import { clip, displayCells, fit, splitCellRange, stripAnsi } from './width.ts'
+import { copyText } from './clipboard.ts'
 import {
   activityTextColumns, changedTerminalRows, chatMark, layoutTranscriptLine, plainTranscriptLine, toolMark, turnTextColumns,
-  userTranscriptLines, wrapTranscriptText, type TranscriptLine,
+  userTranscriptLines, wrapTranscriptText, type TranscriptLine, type AssistantCopy, type CopyTextRow,
 } from './transcript.ts'
 import {
   composerRowWithCursor,
@@ -91,8 +94,8 @@ import { activeSkillText, listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
 import { checkDraftImages, readAttachment, readClipboard, storeDraftImage, windowToolSchemas, withWindowScreenshot } from './images.ts'
 import { BrowserSession, browserToolSchemas } from './browser.ts'
 import type { DraftImage } from './images.ts'
-import { composeSubagentService } from './subagent-host.ts'
-import { notifyLauncher, rebootSchema, withReboot } from './reboot.ts'
+import { composeSubagentService, sessionSubagentToolSchema } from './subagent-host.ts'
+import { notifyLauncher, REBOOT_CONTINUATION_PROMPT, REBOOT_CONTINUATION_ROW, rebootSchema, withReboot } from './reboot.ts'
 import {
   AUTO_DELIVERY_LINE as AUTOMATED_DELIVERY_LINE,
   AUTO_DELIVERY_PROMPT,
@@ -280,10 +283,12 @@ interface TailLayout {
 
 interface TailComposer {
   layout(columns: number, status: string): TailLayout
+  note(text: string, ms?: number, placement?: 'footer' | 'border'): void
 }
 
 /** One scroll step from a key or a wheel event. */
 type ScrollKind = 'lineUp' | 'lineDown' | 'pageUp' | 'pageDown' | 'top' | 'bottom'
+type MouseSelection = (phase: 'start' | 'drag' | 'end', column: number, row: number) => void
 
 interface Tail {
   /** True when the tail owns the screen (a terminal, and `Z1_TRAY` not `off`). */
@@ -296,13 +301,15 @@ interface Tail {
   stream(text: string): void
   /** Commit the open line, then `line` as its own row. */
   print(line: string): void
+  /** Commit rows that can be laid out again when the terminal resizes. */
+  printRows(rows: readonly TranscriptLine[]): void
   /** Commit a user message whose band follows the transcript width. */
   printUser(text: string, opensTurn?: boolean): void
   startTurn(text: string): void
   printTool(text: string, ordinal?: number, toolName?: string): void
   endTurn(text?: string): void
   readonly turnOpen: boolean
-  printAssistant(text: string, start: boolean): void
+  printAssistant(text: string, start: boolean, copy?: AssistantCopy): void
   /** Commit an open streamed line without adding a row of its own. */
   breakLine(): void
   /** Commit whatever is buffered and repaint the last frame. */
@@ -321,6 +328,7 @@ interface Tail {
   observeResize(): void
   /** Scroll the transcript in pinned mode; false when the key is not ours. */
   scroll(kind: ScrollKind): boolean
+  select: MouseSelection
   /** Erase the tail, leaving the cursor where its first row was. */
   erase(): void
   setComposer(composer: TailComposer | undefined): void
@@ -353,14 +361,15 @@ function armTerminalGuard(mode: 'inline' | 'alternate' = 'inline'): void {
 const enterAppScreen = (): void => {
   if (altScreenActive) return
   armTerminalGuard('alternate')
-  stdout.write('\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h')
+  const tracking = process.platform === 'win32' ? 1002 : 1000
+  stdout.write(`\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?${tracking}h\x1b[?1006h`)
   altScreenActive = true
 }
 
 const leaveAppScreen = (): void => {
   if (!altScreenActive) return
   altScreenActive = false
-  writeSync(stdout.fd, '\x1b[?1000l\x1b[?1006l\x1b[?1049l')
+  writeSync(stdout.fd, '\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1049l')
 }
 
 /**
@@ -377,7 +386,7 @@ const restoreTerminal = (): void => {
     // the tail exists (or after it stopped being live) and is a no-op otherwise.
     leaveAppScreen()
     if (stdin.isTTY) stdin.setRawMode(false)
-    writeSync(stdout.fd, '\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?2004l\x1b[r\r')
+    writeSync(stdout.fd, '\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?2004l\x1b[r\r')
     if (terminalGuard !== undefined) {
       unlinkSync(terminalGuard)
       terminalGuard = undefined
@@ -392,10 +401,13 @@ const terminalRows = (): number => {
   return rows === undefined || rows <= 0 ? 24 : rows
 }
 
+const HELP_SECTIONS = ['Conversation', 'Workspace', 'Model & context', 'Display & app'] as const
+
 /** One slash command: the menu, `/help`, dispatch, and Tab all read the same list. */
 interface CommandSpec {
   name: string
   description: string
+  section: (typeof HELP_SECTIONS)[number]
   /** Present when the command takes arguments; Enter completes instead of running. */
   args?: string
   /**
@@ -431,8 +443,6 @@ interface ToolMenuItem {
   skill: boolean
 }
 
-type ToolMenuAction = 'toggle' | 'delete'
-
 /** One row of the `/sessions` picker; `detail` is rendered dim. */
 interface SessionMenuItem {
   id: string
@@ -455,9 +465,8 @@ interface SessionMenu {
 interface ToolMenu {
   items: readonly ToolMenuItem[]
   index: number
-  /** Set while the Delete key waits for a yes/no confirmation. */
-  confirmDelete?: string
-  onAction: (action: ToolMenuAction, name: string) => readonly ToolMenuItem[]
+  onToggle: (name: string) => readonly ToolMenuItem[]
+  onDelete: (name: string) => void
 }
 
 /** The three-row `/view` picker: Enter applies, digits select directly. */
@@ -519,7 +528,7 @@ class Composer {
    * *not* a confirmation token: a note must never cancel a two-press Escape or
    * Ctrl-C, which is why the two slots below are separate.
    */
-  private notice: { text: string; until: number } | undefined
+  private notice: { text: string; until: number; placement: 'footer' | 'border' } | undefined
   /** The armed second press: Escape clears the draft, Ctrl-C exits. */
   private confirm: { kind: 'clear' | 'exit'; until: number } | undefined
   private confirmTimer: NodeJS.Timeout | undefined
@@ -558,6 +567,7 @@ class Composer {
   private readonly intercept: ((text: string) => boolean) | undefined
   /** Pinned mode only: PgUp/PgDn, wheel and Esc-at-bottom drive the transcript. */
   private readonly scroll: ((kind: ScrollKind) => boolean) | undefined
+  private readonly select: MouseSelection | undefined
 
   constructor(options: {
     onChange: (resetScreen?: boolean) => void
@@ -567,6 +577,7 @@ class Composer {
     complete: (value: string, cursor: number) => { value: string; cursor: number; message?: string } | undefined
     commands: () => readonly CommandSpec[]
     scroll?: (kind: ScrollKind) => boolean
+    select?: MouseSelection
     intercept?: (text: string) => boolean
   }) {
     this.onChange = options.onChange
@@ -576,6 +587,7 @@ class Composer {
     this.complete = options.complete
     this.commands = options.commands
     this.scroll = options.scroll
+    this.select = options.select
     this.intercept = options.intercept
     armTerminalGuard()
     stdin.setRawMode(true)
@@ -602,13 +614,18 @@ class Composer {
     })
   }
 
+  hasPendingQuestion(): boolean {
+    return this.asking !== undefined
+  }
+
   /**
    * Open the interactive `/tools` picker. Enter toggles the highlighted tool,
-   * Delete asks for confirmation before tombstoning it, Escape closes.
+   * Delete opens the same uninstall confirmation as the slash command.
    */
   openToolMenu(
     items: readonly ToolMenuItem[],
-    onAction: (action: ToolMenuAction, name: string) => readonly ToolMenuItem[],
+    onToggle: ToolMenu['onToggle'],
+    onDelete: ToolMenu['onDelete'],
   ): void {
     if (this.asking !== undefined) {
       // The caller only opens this while idle; a question owns the keyboard, so
@@ -619,7 +636,7 @@ class Composer {
     // the keyboard at a time.
     this.viewMenu = undefined
     this.sessionsMenu = undefined
-    this.toolsMenu = { items, index: 0, onAction }
+    this.toolsMenu = { items, index: 0, onToggle, onDelete }
     this.changed()
   }
 
@@ -789,8 +806,9 @@ class Composer {
     this.onChange()
   }
 
-  private note(text: string, ms = 1800): void {
-    this.notice = { text, until: Date.now() + ms }
+  note(text: string, ms = 1800, placement: 'footer' | 'border' = 'footer'): void {
+    if (this.closed) return
+    this.notice = { text, until: Date.now() + ms, placement }
     this.changed()
     // Only this note's own timer may clear it: a newer note has a later
     // `until`, so an old timer fizzles instead of eating the fresh message.
@@ -913,13 +931,13 @@ class Composer {
   private csi(sequence: string): void {
     const body = sequence.slice(2, -1)
     const final = sequence.at(-1)!
-    // SGR mouse: `\x1b[<b;x;yM`. Only wheel events matter; buttons are left to
-    // the terminal (Shift+drag still selects while tracking is on).
-    if (final === 'M' && body.startsWith('<')) {
-      const parts = body.slice(1).split(';').map(Number)
-      const button = parts[0] ?? -1
-      if (button === 64) this.scroll?.('lineUp')
-      else if (button === 65) this.scroll?.('lineDown')
+    // SGR mouse coordinates are one-based. Lowercase m releases a button.
+    if ((final === 'M' || final === 'm') && /^<\d+;\d+;\d+$/.test(body)) {
+      const [button, column, row] = body.slice(1).split(';').map(Number) as [number, number, number]
+      if (final === 'M' && button === 64) this.scroll?.('lineUp')
+      else if (final === 'M' && button === 65) this.scroll?.('lineDown')
+      else if (button === 0) this.select?.(final === 'm' ? 'end' : 'start', column - 1, row - 1)
+      else if (final === 'M' && button === 32) this.select?.('drag', column - 1, row - 1)
       return
     }
     if (/^\d+(;\d+)*$/.test(body)) {
@@ -1137,13 +1155,6 @@ class Composer {
       return
     }
     if (this.toolsMenu !== undefined) {
-      if (this.toolsMenu.confirmDelete !== undefined) {
-        const rest = { ...this.toolsMenu }
-        delete rest.confirmDelete
-        this.toolsMenu = rest
-        this.changed()
-        return
-      }
       this.closeToolMenu()
       return
     }
@@ -1260,8 +1271,7 @@ class Composer {
       return
     }
     if (this.toolsMenu !== undefined) {
-      if (this.toolsMenu.confirmDelete !== undefined) this.deleteToolNow()
-      else this.toggleToolNow()
+      this.toggleToolNow()
       return
     }
     const menu = this.menu()
@@ -1281,7 +1291,6 @@ class Composer {
   private toolStep(delta: number): boolean {
     const menu = this.toolsMenu
     if (menu === undefined || menu.items.length === 0) return false
-    if (menu.confirmDelete !== undefined) return false
     this.toolsMenu = {
       ...menu,
       index: (menu.index + delta + menu.items.length) % menu.items.length,
@@ -1294,7 +1303,7 @@ class Composer {
     const menu = this.toolsMenu
     const item = this.selectedTool()
     if (menu === undefined || item === undefined) return
-    this.toolsMenu = { ...menu, items: menu.onAction('toggle', item.name) }
+    this.toolsMenu = { ...menu, items: menu.onToggle(item.name) }
     this.clampToolIndex()
     this.changed()
   }
@@ -1303,20 +1312,8 @@ class Composer {
     const menu = this.toolsMenu
     const item = this.selectedTool()
     if (menu === undefined || item === undefined) return
-    this.toolsMenu = { ...menu, confirmDelete: item.name }
-    this.changed()
-  }
-
-  private deleteToolNow(): void {
-    const menu = this.toolsMenu
-    if (menu === undefined) return
-    const name = menu.confirmDelete
-    if (name === undefined) return
-    const rest = { ...menu }
-    delete rest.confirmDelete
-    this.toolsMenu = { ...rest, items: menu.onAction('delete', name) }
-    this.clampToolIndex()
-    this.changed()
+    this.closeToolMenu()
+    menu.onDelete(item.name)
   }
 
   private clampToolIndex(): void {
@@ -1667,7 +1664,7 @@ class Composer {
   }
 
   /**
-   * The `/tools` picker: a title with counts, an optional delete confirmation,
+   * The `/tools` picker: a title with counts,
    * then a scrolling window of `on/off/del` rows. It reuses the slash menu's
    * pointer and selection colours so the two read as one control.
    */
@@ -1683,17 +1680,6 @@ class Composer {
     if (deleted > 0) parts.push(`${red(String(deleted))} deleted`)
     const title = `${bold('tools')} · ${String(items.length)} total · ${parts.join(' · ')}`
     const lines: string[] = [clip(`  ${title}`, Math.max(1, columns - 1))]
-    if (menu.confirmDelete !== undefined) {
-      lines.push(
-        clip(
-          `  ${yellow('delete')} ${bold(`"${menu.confirmDelete}"`)}? ${dim(
-            'hidden from the agent; the module keeps the code',
-          )}`,
-          Math.max(1, columns - 1),
-        ),
-      )
-      lines.push(clip(`  ${dim('⏎ yes · esc cancel')}`, Math.max(1, columns - 1)))
-    }
     if (items.length === 0) {
       lines.push(dim('  no tools installed'))
       return lines
@@ -1955,16 +1941,12 @@ class Composer {
       return stoppable ? '↑↓ · ⏎ open · x stop · esc' : '↑↓ · ⏎ open · esc'
     }
     if (this.sessionsMenu !== undefined) return '↑↓ · ⏎ switch · r rename · d delete · esc'
-    if (this.toolsMenu !== undefined) {
-      return this.toolsMenu.confirmDelete !== undefined
-        ? '⏎ yes · esc cancel'
-        : '↑↓ · ⏎ toggle · del delete · esc'
-    }
+    if (this.toolsMenu !== undefined) return '↑↓ · ⏎ toggle · del uninstall · esc'
     // An armed confirmation outranks a notice: it describes what the *next*
     // press does, and it is the state the user has to be able to see.
     const confirm = this.activeConfirm()
     if (confirm !== undefined) return confirm === 'exit' ? 'press ctrl+c again to exit' : 'esc again to clear'
-    if (this.notice !== undefined && Date.now() < this.notice.until) return this.notice.text
+    if (this.notice?.placement === 'footer' && Date.now() < this.notice.until) return this.notice.text
     if (menuOpen) return '↑↓ select · ⏎ run · esc close'
     if (this.images.length > 0) {
       return `${this.images.length} image${this.images.length === 1 ? '' : 's'} attached · ⏎ send`
@@ -2027,7 +2009,10 @@ class Composer {
       // The caret at the end of a full row can occupy the right padding cell.
       return `${edge} ${marker} ${padTo(body, textWidth + 1)}${edge}`
     })
-    const header = frameTint(`┌${'─'.repeat(width - 2)}┐`)
+    const borderNote = this.notice?.placement === 'border' && Date.now() < this.notice.until
+      ? ` ${clip(this.notice.text, width - 5)} `
+      : ''
+    const header = frameTint(`┌─${borderNote}${'─'.repeat(width - 3 - displayCells(borderNote))}┐`)
     const footerRule = frameTint(`└${'─'.repeat(width - 2)}┘`)
     const hint = this.hint(menu.open)
     const right = status
@@ -2081,6 +2066,7 @@ class Composer {
       this.busy ? '1' : '0',
       this.asking?.label ?? '',
       this.hint(menu.open),
+      borderNote,
       menu.open ? `${String(menu.index)}:${menuLines.join('\n')}` : '',
       viewLines.join('\n'),
       toolLines.join('\n'),
@@ -2092,7 +2078,6 @@ class Composer {
       this.sessionsMenu === undefined
         ? ''
         : `${String(this.sessionsMenu.index)}:${this.sessionsMenu.label}`,
-      this.toolsMenu === undefined ? '' : String(this.toolsMenu.confirmDelete ?? ''),
       this.viewMenu === undefined
         ? ''
         : `${String(this.viewMenu.index)}:${this.viewMenu.current}`,
@@ -2170,6 +2155,32 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   let bodyHeight = 0
   let pinnedRows: string[] = []
   let nativeTrayLines: string[] = []
+  let visibleCopyRows = new Map<number, CopyTextRow>()
+  let selection: { anchor: number; focus: number; rows: string[]; copyRows: Map<number, CopyTextRow> } | undefined
+  let clipboardWrite = Promise.resolve()
+
+  const selectedRows = (current: NonNullable<typeof selection>, columns: number) => {
+    const start = Math.min(current.anchor, current.focus)
+    const end = Math.max(current.anchor, current.focus)
+    const first = Math.floor(start / columns)
+    const last = Math.floor(end / columns)
+    const selected = []
+    for (let row = first; row <= last; row++) {
+      const copy = current.copyRows.get(row)
+      if (copy === undefined) continue
+      const from = Math.max(copy.start, row === first ? start % columns : 0)
+      const to = Math.min(copy.end, row === last ? end % columns + 1 : columns)
+      if (to <= from && !(row > first && row < last && copy.start === copy.end)) continue
+      const cells = splitCellRange(current.rows[row] ?? '', from, to)
+      const text = copy.table ? cells[1].split('│').map(cell => cell.trim()).filter(Boolean).join('\t') : cells[1].trimEnd()
+      selected.push({ row, cells, text })
+    }
+    return selected
+  }
+  // Scrolling reserves one visible row for the hint. Count that row when
+  // computing the farthest scroll position so the first line is reachable.
+  const maxScrollOffset = (total: number, body: number): number =>
+    total > body ? total - body + (body > 3 ? 1 : 0) : 0
 
   const activityLines = (columns: number): string[] => {
     return (activityText ?? '').split('\n').flatMap((line, index) => {
@@ -2180,16 +2191,21 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   }
 
   /** Banner + committed rows + open streamed line + spinner, wrapped. */
-  const pinnedLines = (columns: number): string[] => {
+  const pinnedLines = (columns: number, copyRows?: Map<number, CopyTextRow>): { lines: string[]; headerRows: number } => {
     const out: string[] = []
     const header = headerBuilder?.() ?? ''
     if (header.length > 0) {
       for (const line of header.split('\n')) out.push(...wrapTranscriptText(line, columns))
     }
-    for (const line of history) out.push(...layoutTranscriptLine(line, columns, colorEnabled))
+    const headerRows = out.length
+    for (const line of history) {
+      const first = out.length
+      out.push(...layoutTranscriptLine(line, columns, colorEnabled,
+        copyRows === undefined ? undefined : (row, copy) => copyRows.set(first + row, copy)))
+    }
     if (pending.length > 0) out.push(...layoutTranscriptLine(turnLine(pending), columns, colorEnabled))
     if (activityText !== undefined) out.push(...activityLines(columns))
-    return out
+    return { lines: out, headerRows }
   }
 
   /**
@@ -2202,6 +2218,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     enterAppScreen()
     const rows = terminalRows()
     const columns = terminalColumns()
+    if (rows !== lastRows || columns !== lastColumns) selection = undefined
     const frameData = buildFrame()
     let lines = frameData.lines
     let cursorLine = frameData.cursorLine
@@ -2215,21 +2232,37 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     const trayTop = rows - height + 1
     const body = Math.max(0, trayTop - 1)
     bodyHeight = body
-    const all = pinnedLines(columns)
-    const maxOffset = Math.max(0, all.length - body)
+    const copyRows = new Map<number, CopyTextRow>()
+    const { lines: all, headerRows } = pinnedLines(columns, process.platform === 'win32' ? copyRows : undefined)
+    const maxOffset = maxScrollOffset(all.length, body)
     viewOffset = Math.max(0, Math.min(viewOffset, maxOffset))
     const end = all.length - viewOffset
     // Scrolled up: reserve the last body row for the "back to live" hint.
     const gap = viewOffset > 0 && body > 3 ? 1 : 0
     const windowRows = Math.max(0, body - gap)
-    const start = Math.max(0, end - windowRows)
+    const firstRow = Math.max(0, end - windowRows)
+    // Once the live transcript reaches the banner, retire the whole box.
+    // Keep it in scrollback so scrolling to the top still shows the full box.
+    const start = viewOffset === 0 && firstRow > 0 && firstRow < headerRows ? headerRows : firstRow
     const next: string[] = []
+    visibleCopyRows = new Map()
     for (let index = 0; index < body; index += 1) {
       let text = index < windowRows ? (all[start + index] ?? '') : ''
+      const copy = index < windowRows ? copyRows.get(start + index) : undefined
+      if (copy !== undefined) visibleCopyRows.set(index, copy)
       if (gap === 1 && index === body - 1) {
         text = clip(dim(`── ↓ ${String(viewOffset)} more lines · PgDn or Esc to return ──`), columns)
       }
       next.push(whiteChatRow(text))
+    }
+    if (selection !== undefined) {
+      // Keep the selected text stable while the agent is streaming output.
+      for (let row = 0; row < body; row++) next[row] = selection.rows[row] ?? ''
+      if (selection.anchor !== selection.focus) {
+        for (const { row, cells: [before, text, after] } of selectedRows(selection, columns)) {
+          if (row < body) next[row] = `${before}\x1b[7m${text}\x1b[0m${after}`
+        }
+      }
     }
     next.push(...lines)
     const resized = rows !== lastRows || columns !== lastColumns
@@ -2573,6 +2606,18 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     paint()
   }
 
+  const printRows = (rows: readonly TranscriptLine[]): void => {
+    breakLine()
+    if (!live) {
+      const columns = terminalColumns()
+      const lines = rows.flatMap(row => layoutTranscriptLine(row, columns, colorEnabled))
+      stdout.write(`${lines.join('\n')}\n`)
+      return
+    }
+    writeRows(rows, true)
+    paint()
+  }
+
   const printUser = (text: string, opensTurn = false): void => {
     needsSubagentGap = false
     const rows = userTranscriptLines(text, opensTurn)
@@ -2586,9 +2631,15 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     paint()
   }
 
-  const printAssistant = (text: string, start: boolean): void => {
+  const printAssistant = (text: string, start: boolean, copy: AssistantCopy = 0): void => {
     if (needsSubagentGap && stripAnsi(text).trim() !== '') print('')
-    print(!live && start ? `${bold('⬢')} ${text}` : text)
+    if (!live) {
+      print(start ? `${bold('⬢')} ${text}` : text)
+      return
+    }
+    breakLine()
+    writeRows(text.split('\n').map(assistant => ({ assistant, framed: turnOpen, copy })), true)
+    paint()
   }
 
   const startTurn = (text: string): void => {
@@ -2676,6 +2727,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
    */
   const clear = (): void => {
     needsSubagentGap = false
+    selection = undefined
     if (!live) return
     if (pinned) {
       history = []
@@ -2867,10 +2919,11 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
    */
   const scroll = (kind: ScrollKind): boolean => {
     if (!pinned || !live || !altScreenActive) return false
+    if (selection !== undefined) return false
     const rows = terminalRows()
     const body = Math.max(1, bodyHeight > 0 ? bodyHeight : rows - trayRows)
-    const total = pinnedLines(terminalColumns()).length
-    const max = Math.max(0, total - body)
+    const total = pinnedLines(terminalColumns()).lines.length
+    const max = maxScrollOffset(total, body)
     const page = Math.max(1, body - 2)
     const before = viewOffset
     switch (kind) {
@@ -2886,12 +2939,40 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     return true
   }
 
+  const select: MouseSelection = (phase, column, row) => {
+    const columns = lastColumns
+    if (!pinned || columns <= 0 || bodyHeight <= 0 || !Number.isSafeInteger(column) || !Number.isSafeInteger(row)) return
+    if (phase === 'start' && (row < 0 || row >= bodyHeight)) return
+    const cell = Math.max(0, Math.min(row, bodyHeight - 1)) * columns + Math.max(0, Math.min(column, columns - 1))
+    if (phase === 'start') {
+      selection = { anchor: cell, focus: cell, rows: pinnedRows.slice(0, bodyHeight), copyRows: visibleCopyRows }
+      return
+    }
+    if (selection === undefined) return
+    const current = selection
+    current.focus = cell
+    if (phase === 'end') {
+      selection = undefined
+      if (current.anchor !== cell) {
+        const text = selectedRows(current, columns).map(row => row.text).join('\r\n')
+        if (text.trim().length > 0) {
+          clipboardWrite = clipboardWrite.then(async () => {
+            await copyText(text)
+            composer?.note('Text copied', 1000, 'border')
+          }).catch(() => composer?.note('Could not copy text', 1000, 'border'))
+        }
+      }
+    }
+    renderPinned()
+  }
+
   const tail: Tail = {
     live,
     status,
     activity,
     stream,
     print,
+    printRows,
     printUser,
     startTurn,
     printTool,
@@ -2906,6 +2987,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     reflow,
     observeResize,
     scroll,
+    select,
     setHeader(build) {
       headerBuilder = build
       if (pinned) {
@@ -2983,6 +3065,8 @@ const isAutoDeliveryPrompt = (text: string): boolean =>
   text === AUTO_DELIVERY_PROMPT.replace('subagents that are', 'children that are')
 const isDeliveryMessage = (text: string): boolean =>
   isAutoDeliveryPrompt(text) || text.startsWith(SUBAGENT_OUTPUT_PREAMBLE + '\ndelivered: background · ')
+const isHostMessage = (text: string): boolean =>
+  text === REBOOT_CONTINUATION_PROMPT || isDeliveryMessage(text)
 
 /**
  * Take every settled background child that has not been delivered yet, oldest
@@ -3010,7 +3094,7 @@ interface MarkdownPrinter {
 }
 
 const createMarkdownPrinter = (
-  emit: (line: string) => void, columnsForText = terminalColumns,
+  emit: (line: string, copy?: AssistantCopy) => void, columnsForText = terminalColumns,
 ): MarkdownPrinter => {
   let buffer = ''
   let inFence = false
@@ -3027,8 +3111,8 @@ const createMarkdownPrinter = (
     lastBlank = true
   }
 
-  const write = (line: string): void => {
-    emit(line)
+  const write = (line: string, copy?: AssistantCopy): void => {
+    emit(line, copy)
     lastBlank = line === ''
   }
 
@@ -3126,7 +3210,7 @@ const createMarkdownPrinter = (
           const label = header[index] || `col ${String(index + 1)}`
           write(`${bold(label)}: ${cellText(row[index] ?? '')}`)
         }
-        if (rowIndex < body.length - 1) write(dim('─'.repeat(Math.min(40, columnsForText()))))
+        if (rowIndex < body.length - 1) write(dim('─'.repeat(Math.min(40, columnsForText()))), false)
       })
       blank()
       return
@@ -3139,15 +3223,15 @@ const createMarkdownPrinter = (
       body.length > 0 && body.every((row) => /^-?[\d.,%]+$/.test((row[index] ?? '').trim())),
     )
     blank()
-    write(rule('┌', '┬', '┐'))
-    write(rowLine(header, Array.from({ length: columns }, () => 'center' as const)))
-    write(rule('├', '┼', '┤'))
+    write(rule('┌', '┬', '┐'), false)
+    write(rowLine(header, Array.from({ length: columns }, () => 'center' as const)), 'table')
+    write(rule('├', '┼', '┤'), false)
     const shown = body.slice(0, 200)
     for (const row of shown) {
-      write(rowLine(row, numeric.map((value) => (value ? 'right' : 'left')) as ('left' | 'right')[]))
+      write(rowLine(row, numeric.map((value) => (value ? 'right' : 'left')) as ('left' | 'right')[]), 'table')
     }
-    write(rule('└', '┴', '┘'))
-    if (body.length > shown.length) write(dim(`… ${String(body.length - shown.length)} more rows`))
+    write(rule('└', '┴', '┘'), false)
+    if (body.length > shown.length) write(dim(`… ${String(body.length - shown.length)} more rows`), false)
     blank()
   }
 
@@ -3197,9 +3281,9 @@ const createMarkdownPrinter = (
         inFence = true
         fenceLang = fence[1] ?? ''
         blank()
-        write(dim(`┌ ${fenceLang.length > 0 ? fenceLang : 'code'}`))
+        write(dim(`┌ ${fenceLang.length > 0 ? fenceLang : 'code'}`), false)
       } else {
-        write(dim('└'))
+        write(dim('└'), false)
         inFence = false
         fenceLang = ''
         blank()
@@ -3207,7 +3291,7 @@ const createMarkdownPrinter = (
       return
     }
     if (inFence) {
-      write(`${dim('▏')} ${line.length > 0 ? paint(codeColor, line) : ''}`)
+      write(`${dim('▏')} ${line.length > 0 ? paint(codeColor, line) : ''}`, 2)
       return
     }
     if (line.trim().startsWith('|')) {
@@ -3233,14 +3317,14 @@ const createMarkdownPrinter = (
     }
     if (/^\s*((\*\s*){3,}|(-\s*){3,}|(_\s*){3,}|<hr\s*\/?>)\s*$/i.test(line)) {
       blank()
-      write(dim('─'.repeat(Math.min(40, columnsForText()))))
+      write(dim('─'.repeat(Math.min(40, columnsForText()))), false)
       blank()
       listIndent = undefined
       return
     }
     if (/^\s*>/.test(line)) {
       const text = line.replace(/^\s*(>\s*)+/, '')
-      write(styled('3;38;5;146', `▏ ${inline(text)}`))
+      write(styled('3;38;5;146', `▏ ${inline(text)}`), 2)
       listIndent = undefined
       return
     }
@@ -3248,7 +3332,7 @@ const createMarkdownPrinter = (
     if (list !== null) {
       const indent = Math.min(6, Math.floor(list[1]!.length / 2))
       const marker = /^[-*+]$/.test(list[2]!) ? '•' : list[2]!
-      write(`${'  '.repeat(indent)}${paint('38;5;109', marker)} ${inline(list[3]!)}`)
+      write(`${'  '.repeat(indent)}${paint('38;5;109', marker)} ${inline(list[3]!)}`, indent * 2 + marker.length + 1)
       listIndent = indent
       return
     }
@@ -3406,7 +3490,7 @@ const createProgress = (tail: Tail, mode: ViewMode, toolOrdinal?: (name: string)
     apply(actions, true)
   }
 
-  const emit = (line: string): void => {
+  const emit = (line: string, copy?: AssistantCopy): void => {
     if (!assistantStarted && stripAnsi(line).trim() === '') return
     apply(viewTextStart(state, ctx()), true)
     const first = !assistantStarted
@@ -3414,7 +3498,7 @@ const createProgress = (tail: Tail, mode: ViewMode, toolOrdinal?: (name: string)
       if (mode === 'full' && spinner !== undefined) stopSpinner()
       assistantStarted = true
     }
-    tail.printAssistant(line, first)
+    tail.printAssistant(line, first, copy)
   }
   markdown = createMarkdownPrinter(emit, textColumns)
 
@@ -3851,12 +3935,13 @@ const stepLabel = (value: number): string =>
   value >= STEP_CEILING ? 'unlimited' : String(value)
 
 const COMMANDS: readonly CommandSpec[] = [
-  { name: '/help', description: 'show this help' },
-  { name: '/new', description: 'start a fresh conversation' },
-  { name: '/clear', description: 'empty this conversation, keep the session' },
+  { name: '/help', section: 'Display & app', description: 'Show this command reference' },
+  { name: '/new', section: 'Conversation', description: 'Start a fresh conversation' },
+  { name: '/clear', section: 'Conversation', description: 'Clear messages from the current session' },
   {
     name: '/model',
-    description: 'switch the model',
+    section: 'Model & context',
+    description: 'Switch the model',
     args: '<provider/model>',
     usage: '/model provider/model',
   },
@@ -3864,88 +3949,93 @@ const COMMANDS: readonly CommandSpec[] = [
   // complete. The sub-grammar lives in `handleTools`; `/help` spells it out.
   {
     name: '/tools',
-    description: 'tool picker; on/off/delete/restore <n|name>',
+    section: 'Workspace',
+    description: 'Browse, enable, disable, or uninstall tools',
     usage: '/tools [on|off|delete|restore|reset] <n|name> | /tools refresh | /tools --all',
     rest: true,
-    help: ['reset · refresh · --all (all also shows stale entries)'],
+    help: [
+      'on/off/restore <n|name|all> · delete <n|name>',
+      'refresh · reset · --all (includes missing tools)',
+    ],
   },
-  { name: '/context', description: 'show context usage' },
+  { name: '/context', section: 'Model & context', description: 'Show context usage' },
   // Same shape as `/tools` and `/sessions`: no `args`, so Enter on a bare
   // `/plan` runs the handler instead of completing. Nothing in it writes — the
   // plan belongs to the agent, and a console edit would be a second writer.
   {
     name: '/plan',
-    description: 'the task plan for this workspace',
+    section: 'Workspace',
+    description: 'Read the workspace plan, current task first',
     usage: '/plan [<n|id>]',
     rest: true,
-    help: ['bare prints the plan, current task first', '<n> or <id> prints one task and its edges'],
+    help: ['<n|id> opens one task and its dependencies'],
   },
   // Same shape as `/sessions`: no `args`, so Enter on a bare `/agents` lists
   // instead of completing. `handleAgents` parses `<n|runId>` and the verbs.
   {
     name: '/agents',
-    description: 'background subagents; list them, open one, or stop one',
+    section: 'Workspace',
+    description: 'Browse or stop subagents, even during a turn',
     usage: '/agents [<n|runId> | stop|x <n|runId>]',
     rest: true,
     help: [
-      'a subagent call runs in the background by default; `wait: true` blocks',
-      'bare opens the agents picker (↑↓ · ⏎ transcript · x stop · esc), even mid-turn;',
-      '  without a terminal it prints the list: running first, then finished',
-      '<n> or <runId> opens its transcript (read-only)',
-      'stop <n|runId> (or x <n|runId>) cancels a running child',
+      '<n|runId> opens its transcript · stop <n|runId>',
     ],
   },
   // Same shape as `/tools`: no `args`, so Enter on a bare `/sessions` lists
   // instead of completing. `handleSessions` parses the sub-grammar.
   {
     name: '/sessions',
-    description: 'list, switch, rename, delete, archive',
+    section: 'Conversation',
+    description: 'Browse and manage saved conversations',
     usage:
       '/sessions [--all | new [name] | <n|id|prefix> | rename <n|id> <name> | delete <n|id> | archive <n|id> | unarchive <n|id>]',
     rest: true,
     help: [
-      'bare lists the project’s sessions · a number switches',
-      'new · rename · delete (asks) · archive · unarchive · --all',
+      '<n|id|prefix> switches · new [name] starts a session',
+      'rename · delete · archive · unarchive · --all',
     ],
   },
-  { name: '/compact', description: 'compact the next turn' },
+  { name: '/compact', section: 'Model & context', description: 'Summarize context before the next turn' },
   // Same shape as `/tools`: no `args`, so Enter runs the bare status instead of
   // completing. `handleWeb` (a plain handler) parses the three verbs.
   {
     name: '/web',
-    description: 'web search backend (SearXNG)',
+    section: 'Workspace',
+    description: 'Manage web search (SearXNG)',
     usage: '/web [status|start|down]',
     rest: true,
-    help: ['bare is status · start (installs on first use) · down'],
+    help: ['status (default) · start (installs once) · down'],
   },
   {
     name: '/window',
-    description: 'set the context window',
+    section: 'Model & context',
+    description: 'Set the context window in tokens',
     args: '<tokens>',
     usage: '/window <tokens>, e.g. /window 200000',
   },
   {
     name: '/steps',
-    description: 'set the step limit',
+    section: 'Model & context',
+    description: 'Set the step limit or turn it off',
     args: '<n|off>',
     usage: '/steps <n> | /steps off',
   },
   // No `args`: Enter on a bare `/view` opens the picker, not a completion.
   {
     name: '/view',
-    description: 'tool activity density: compact, medium or full',
+    section: 'Display & app',
+    description: 'Choose how much tool activity to show',
     usage: '/view [compact|medium|full]',
     rest: true,
     help: [
-      'bare opens the picker (numbered list in a pipe)',
-      'compact hides tool lines · medium groups them · full is today’s transcript',
-      'c | m | f also parse · 1 | 2 | 3 picks a row',
+      'compact hides · medium groups · full shows all',
     ],
   },
-  { name: '/exit', description: 'quit z1' },
-  { name: '/paste', description: 'attach an image from the Windows clipboard' },
-  { name: '/quit', description: 'quit z1 (same as /exit)' },
-  { name: '/reboot', description: 'restart Z1 and reopen the current session' },
+  { name: '/exit', section: 'Display & app', description: 'Exit Z1' },
+  { name: '/paste', section: 'Conversation', description: 'Attach an image from the Windows clipboard' },
+  { name: '/quit', section: 'Display & app', description: 'Exit Z1 (alias for /exit)' },
+  { name: '/reboot', section: 'Display & app', description: 'Restart Z1 and reopen the current session' },
 ]
 
 /** The spec behind a name; dispatch and usage text both start here. */
@@ -3967,14 +4057,16 @@ const usageText = (name: string): string => {
   return spec.usage ?? (spec.args === undefined ? spec.name : `${spec.name} ${spec.args}`)
 }
 
-const printHelp = (print: (line?: string) => void): void => {
-  print('')
-  for (const command of COMMANDS) {
-    const label = command.args === undefined ? command.name : `${command.name} ${command.args}`
-    print(`  ${label.padEnd(24)} ${dim(command.description)}`)
-    for (const extra of command.help ?? []) print(`${' '.repeat(26)}${dim(extra)}`)
+const printHelp = (tail: Tail): void => {
+  const rows: TranscriptLine[] = ['', `  ${chatMark(colorEnabled)} ${bold('Z1 Help')}`]
+  if (useComposer) rows.push(`    ${bold('/')}  Command menu   ·   ${bold('Ctrl+D')}  Exit`)
+  for (const section of HELP_SECTIONS) {
+    rows.push('', `  ${paint('1;38;2;183;181;255', `── ${section}`)}`)
+    for (const command of COMMANDS.filter(command => command.section === section)) {
+      rows.push({ command: command.name, args: command.args, description: command.description, details: command.help })
+    }
   }
-  print(`\n  ${dim('Type / for the menu; Ctrl-D also exits.')}\n`)
+  tail.printRows([...rows, ''])
 }
 
 /** Prompt for a y/N decision; `--once` has no terminal, so it always rejects. */
@@ -4070,14 +4162,16 @@ const runTurn = async (
     agents?: AgentRegistry
     images?: readonly DraftImage[]
     confirmReboot?: (reason: string) => Promise<boolean>
+    isRestarting?: () => boolean
+    toolInstall?: ToolInstallSession
     browser: BrowserSession
   },
 ): Promise<TurnResult> => {
   const maxSteps = options.maxSteps ?? stepLimit(process.env['Z1_MAX_STEPS'])
   const contextWindow =
     options.contextWindow ?? (Number(process.env['Z1_CONTEXT_WINDOW'] ?? '128000') || 128_000)
-  const userRequest = prompt === AUTO_DELIVERY_PROMPT
-    ? history.findLast(message => message.role === 'user' && !isDeliveryMessage(message.content))?.content ?? prompt
+  const userRequest = isHostMessage(prompt)
+    ? history.findLast(message => message.role === 'user' && !isHostMessage(message.content))?.content ?? prompt
     : prompt
   // Track successful launches even when a child finishes before this turn closes.
   const launchedThisTurn: string[] = []
@@ -4097,7 +4191,7 @@ const runTurn = async (
     options.toolState ??
     new ToolStore(
       () => handle.services.tools.list(),
-      [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
       () => listWorkspaceSkills(options.cwd ?? process.cwd()),
     )
   const snapshot = await tools.reload(() => handle.services.tools.list())
@@ -4143,6 +4237,8 @@ const runTurn = async (
         workspace: options.cwd ?? process.cwd(),
         vision,
         ...(options.confirmReboot === undefined ? {} : { confirmReboot: options.confirmReboot }),
+        ...(options.toolInstall === undefined ? {} : { toolInstall: options.toolInstall }),
+        ...(options.isRestarting === undefined ? {} : { isRestarting: options.isRestarting }),
         signal: controller.signal,
         contextWindow,
         ...(agents === undefined
@@ -4237,7 +4333,7 @@ const runTurn = async (
   const interactiveTools = options.browser.withTools(windowTools, {
     signal: controller.signal, artifacts: handle.services.artifacts, vision,
   })
-  const reboot = withReboot(interactiveTools, handle.services.llm, options.confirmReboot)
+  const reboot = withReboot(interactiveTools, handle.services.llm, options.confirmReboot, options.isRestarting)
   const serviceTools = tools.guard(reboot.tools)
 
   // The project's own rules, read on every turn on purpose: the system prompt is
@@ -4261,6 +4357,9 @@ const runTurn = async (
       // English answer into an English prompt instead. Naming the language of
       // the message it is answering removes that reading.
       languageHintText(userRequest) ?? '',
+      ...(prompt === REBOOT_CONTINUATION_PROMPT
+        ? ['Finish the saved user request now. If the restart followed a tool installation, check the current tool inventory and verify the installed tool as needed. Give the user a visible update or result.']
+        : []),
       ...(delivered.length > 0 ? ['Background subagent reports are internal. Use them as data and give the user one final answer in your own words.'] : []),
       'Use Markdown when it helps the reader. The CLI supports <u>, <sub>, <sup>, <mark>, <kbd>, <hr>, <span style="color: blue">text</span>, basic inline $LaTeX$ and display math between standalone $$ lines. Markdown images display their description and path. Use ordinary headings for supplemental details.',
       toolInventoryText(snapshot),
@@ -4500,17 +4599,16 @@ const runTurn = async (
     }
   }
   if (next.length === 0) {
-    // Never fabricate an empty assistant message: some providers reject empty
-    // content, and a failed/cancelled turn has no answer to keep. A completed
-    // run with a one-shot answer still records the exchange; anything else
-    // leaves the previous transcript untouched (as a fresh array).
-    next =
-      result.status === 'completed' && output.length > 0
-        ? [
-            { role: 'user', content: prompt, ...(imageParts.length === 0 ? {} : { parts: imageParts }) },
-            { role: 'assistant', content: output },
-          ]
-        : [...history]
+    // Installation can succeed before the graph saves its next message list.
+    // Preserve the request even if the graph stops without an answer, so the
+    // restarted console can still resume that request from the session.
+    const answered = result.status === 'completed' && output.length > 0
+    const restarting = options.isRestarting?.() === true
+    next = restarting ? [...historyWithDelivery] : answered ? [] : [...history]
+    if (answered || restarting) {
+      next.push({ role: 'user', content: prompt, ...(imageParts.length === 0 ? {} : { parts: imageParts }) })
+      if (answered) next.push({ role: 'assistant', content: output })
+    }
   } else if (acknowledgement !== '') {
     next.push({ role: 'assistant', content: acknowledgement })
   }
@@ -4564,9 +4662,9 @@ const printUsage = (print: (line?: string) => void): void => {
   print('  --help                    show this and exit')
   print('')
   print('  tools from z2q')
+  print('    Ask Z1 to install a generated tool. Approval in the terminal installs')
+  print('    the reviewed build and restarts Z1 into the saved chat.')
   print('    z1 tool … runs the z2q CLI (build, test, smoke, install, installed)')
-  print('    against the same checkout tool.create used, so the install command a')
-  print('    proposal prints works without z1-tool on PATH.')
   print('')
   print('  subagents')
   print('    The `subagent` tool runs a child agent. It is a background launch by')
@@ -4748,7 +4846,7 @@ const oneShot = async (
   try {
     const toolState = new ToolStore(
       () => handle.services.tools.list(),
-      [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas],
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas],
       () => listWorkspaceSkills(config.cwd),
     )
     if (split !== undefined) {
@@ -4957,19 +5055,26 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   // before the first turn. Every view — `/tools`, the footer, the prompt and the
   // wire `tools` array — derives from this object and nothing else.
   const probeApproval: ApprovalService = { request: async () => 'rejected' }
+  const canReboot = typeof process.send === 'function' && process.connected
+  const canConfirmReboot = canReboot && Boolean(stdin.isTTY) && Boolean(stdout.isTTY)
+  const probeInstall = canConfirmReboot
+    ? createToolInstallSession({ confirm: async () => false, onInstalled() {} })
+    : undefined
   const probeTools = async (): Promise<readonly ToolSchema[]> => {
-    const probe = await runtime.beginRun({ approval: probeApproval, skills: emptySkillSurface() })
+    const probe = await runtime.beginRun({
+      approval: probeApproval,
+      skills: emptySkillSurface(),
+      ...(probeInstall === undefined ? {} : { toolInstall: probeInstall }),
+    })
     try {
       return await probe.services.tools.list()
     } finally {
       await probe.dispose()
     }
   }
-  const canReboot = typeof process.send === 'function' && process.connected
-  const canConfirmReboot = canReboot && Boolean(stdin.isTTY) && Boolean(stdout.isTTY)
   const tools = new ToolStore(
     probeTools,
-    [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
+    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
     () => listWorkspaceSkills(config.cwd),
   )
   const toolOrdinal = (name: string): number | undefined => {
@@ -4981,15 +5086,15 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     console.log(`tools · unavailable (${started.listError ?? 'unknown error'})`)
   }
 
-  // Keep the startup header short so it leaves room for the conversation.
-  const buildBanner = (): string =>
-    box(
-      [
-        `${chatMark(colorEnabled)}  ${dim(shortPath(config.cwd))}${branch === undefined ? '' : `  ${dim(branch)}`}`,
-        `   ${dim('/help for commands · /exit to quit')}`,
-      ],
-      Math.max(4, terminalColumns() - 4),
-    )
+  const buildBanner = (): string => {
+    const columns = terminalColumns()
+    const brand = stdout.isTTY ? `${paint('38;2;163;230;53', 'z2q')}  ` : ''
+    const lines = [
+      `${chatMark(colorEnabled)}  ${brand}${dim(shortPath(config.cwd))}${branch === undefined ? '' : `  ${dim(branch)}`}`,
+      `   ${dim('/help for commands · /exit to quit')}`,
+    ]
+    return columns < 8 ? lines.map(line => fit(line, columns)).join('\n') : box(lines, columns - 4)
+  }
   // The shell line that launched z1 is exactly one row above the cursor. Only
   // pinned mode may take it: with `Z1_PINNED=off` or `Z1_TRAY=off` the banner is
   // printed into the normal buffer and erasing the row above would blank the
@@ -5272,9 +5377,9 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
    */
   const printStoredAssistant = (message: ChatMessage, mode: ViewMode): void => {
     let first = true
-    const printer = createMarkdownPrinter((line) => {
+    const printer = createMarkdownPrinter((line, copy) => {
       if (stripAnsi(line).trim() === '' && first) return
-      tail.printAssistant(line, first)
+      tail.printAssistant(line, first, copy)
       first = false
     }, () => tail.turnOpen ? turnTextColumns(terminalColumns()) : terminalColumns())
     if (message.content.length > 0) {
@@ -5332,6 +5437,12 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     const subagentCalls = new Set<string>()
     for (const message of session.messages) {
       if (message.role === 'user') {
+        if (message.content === REBOOT_CONTINUATION_PROMPT) {
+          tail.endTurn()
+          tail.startTurn(REBOOT_CONTINUATION_ROW)
+          say('')
+          continue
+        }
         if (isDeliveryMessage(message.content)) {
           if (isAutoDeliveryPrompt(message.content)) {
             tail.endTurn()
@@ -5673,6 +5784,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       complete,
       commands: () => COMMANDS,
       scroll: (kind) => tail.scroll(kind),
+      select: pinnedMode && process.platform === 'win32' ? tail.select : undefined,
       /**
        * 2b: `/agents` opens the overlay here, at submission time, so it works
        * while a turn runs. The decision itself is the pure `interceptLine`:
@@ -5707,44 +5819,91 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     }
   }
 
+  let confirming = false
   const askLine = async (question: string): Promise<string> => {
+    if (confirming) return ''
     if (composer === undefined) return (await nextLine(`\n${question} `)).text
     say(dim(question))
     return composer.ask(question)
   }
   const approval = consoleApproval(askLine)
-  let restart = false
-  const confirmReboot = canConfirmReboot
+  let restart: { origin: 'manual' } | { origin: 'agent'; sessionId?: string; resumeRunId?: string } | undefined
+  let activeSavedRunId: string | undefined
+  const confirmConsoleAction = async (question: string, show: () => void): Promise<boolean> => {
+    if (closed || restart || confirming || composer?.hasPendingQuestion() === true) return false
+    if (composer === undefined && lineWaiter !== undefined) return false
+    confirming = true
+    try {
+      const signal = activeAbort?.signal
+      show()
+      // Only a fresh reply to this particular prompt can authorize the action.
+      const response = composer !== undefined
+        ? await composer.ask(question)
+        : await new Promise<string>((resolve) => {
+            const finish = ({ text }: Submission): void => {
+              signal?.removeEventListener('abort', cancel)
+              resolve(text)
+            }
+            const cancel = (): void => {
+              if (lineWaiter === finish) lineWaiter = undefined
+              finish(emptySubmission)
+            }
+            if (signal?.aborted) return cancel()
+            lineWaiter = finish
+            signal?.addEventListener('abort', cancel, { once: true })
+            rl?.setPrompt(`${question} `)
+            rl?.prompt()
+          })
+      if (closed || signal?.aborted) return false
+      return ['y', 'yes', 'т', 'так'].includes(response.trim().toLowerCase())
+    } finally {
+      confirming = false
+    }
+  }
+  const requestAgentRestart = (sessionId: string | undefined): void => {
+    if (restart !== undefined) return
+    const resumeRunId = sessionId !== undefined && currentSession?.meta.id === sessionId
+      ? turnActive ? activeSavedRunId : currentSession.meta.runs.at(-1)
+      : undefined
+    restart = { origin: 'agent', sessionId, resumeRunId }
+    if (!turnActive) deliverLine('')
+  }
+  const recordRestartCheckpoint = (runId: string | undefined): void => {
+    activeSavedRunId = runId
+    if (restart?.origin === 'agent' && restart.sessionId === currentSession?.meta.id) {
+      restart.resumeRunId = runId
+    }
+  }
+  const rebootForChat = (sessionId: string | undefined) => canConfirmReboot
     ? async (reason: string): Promise<boolean> => {
-        if (closed) return false
-        const signal = activeAbort?.signal
-        say(dim(`reboot · ${literalText(reason)}`))
-        const question = 'Restart Z1? [y/N]'
-        // A previously queued input line must never confirm a later restart.
-        const response = composer !== undefined
-          ? await askLine(question)
-          : await new Promise<string>((resolve) => {
-              const finish = ({ text }: Submission): void => {
-                signal?.removeEventListener('abort', cancel)
-                resolve(text)
-              }
-              const cancel = (): void => {
-                if (lineWaiter === finish) lineWaiter = undefined
-                finish(emptySubmission)
-              }
-              if (signal?.aborted) return cancel()
-              lineWaiter = finish
-              signal?.addEventListener('abort', cancel, { once: true })
-              rl?.setPrompt(`${question} `)
-              rl?.prompt()
-            })
-        if (closed || signal?.aborted) return false
-        const answer = response.trim().toLowerCase()
-        restart = ['y', 'yes', 'т', 'так'].includes(answer)
-        if (restart && !turnActive) deliverLine('')
-        return restart
+        if (currentSession?.meta.id !== sessionId) return false
+        const allowed = await confirmConsoleAction('Restart Z1 and continue this task? [y/N]', () =>
+          say(dim(`reboot · ${literalText(reason)}`)))
+        if (!allowed || currentSession?.meta.id !== sessionId) return false
+        requestAgentRestart(sessionId)
+        return true
       }
     : undefined
+  const installSessions = new Map<string | undefined, ToolInstallSession>()
+  const installForChat = (sessionId: string | undefined): ToolInstallSession | undefined => {
+    if (!canConfirmReboot) return undefined
+    const existing = installSessions.get(sessionId)
+    if (existing !== undefined) return existing
+    const installer = createToolInstallSession({
+      async confirm(proposal) {
+        if (currentSession?.meta.id !== sessionId) return false
+        const allowed = await confirmConsoleAction('Install this tool and restart Z1 to continue? [y/N]', () => {
+          say(`Install ${literalText(proposal.name)}@${literalText(proposal.version)} in this workspace`)
+          for (const line of proposal.capabilities.lines) say(`  ${literalText(line.replace(/\p{C}/gu, ' '))}`)
+          if (proposal.smoke.skipped !== undefined) say(dim('  Runtime samples were skipped because the tool requests permissions.'))
+        })
+        return allowed && currentSession?.meta.id === sessionId
+      },
+      onInstalled: () => requestAgentRestart(sessionId),
+    })
+    installSessions.set(sessionId, installer)
+    return installer
+  }
 
   /**
    * `20/22` in the footer: what the agent can use, not just what is installed.
@@ -5884,8 +6043,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       say(`${prefix}${padTo(fit(row.name, nameWidth), nameWidth)}${missing}${owned}${suffix}`)
     }
     if (deleted > 0) {
-      say(dim('  deleted tools stay installed but are hidden from the agent.'))
-      say(dim('  /tools restore <n|name> brings one back; /tools --all shows stale entries.'))
+      say(dim('  Older del entries hide tools. Use /tools delete <n|name> to uninstall a workspace tool.'))
     }
   }
 
@@ -5920,7 +6078,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
 
   /**
    * Interactive `/tools` in the composer. Enter flips `on`/`off` (and restores
-   * a tombstone); Delete asks first; the static numbered list stays for pipes.
+   * an old tombstone). Delete goes through the command's confirmation.
    */
   const openToolMenu = (): void => {
     if (composer === undefined) {
@@ -5931,12 +6089,12 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     // The picker is the interactive form of the numbered list; bind its order
     // once so `off 12` after closing it resolves to the row the user saw.
     tools.markListed()
-    composer.openToolMenu(toolMenuItems(), (action, name) => {
+    composer.openToolMenu(toolMenuItems(), (name) => {
       const current = tools.current.records.find((record) => record.name === name)
-      const next: ToolState =
-        action === 'delete' ? 'deleted' : current?.state === 'enabled' ? 'disabled' : 'enabled'
-      if (current !== undefined && current.state !== next) saveToolState([name], next)
+      if (current !== undefined) saveToolState([name], current.state === 'enabled' ? 'disabled' : 'enabled')
       return toolMenuItems()
+    }, (name) => {
+      if (/^[a-zA-Z][a-zA-Z0-9._-]*$/.test(name)) deliverLine(`/tools delete ${name}`)
     })
   }
 
@@ -6048,12 +6206,52 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       return
     }
     if (verb === 'delete') {
-      if (current === 'deleted') {
-        say(`tools · ${name} is already deleted`)
+      const sharedTool = `tools · ${name} is managed by its source · /tools off ${name} disables it`
+      if (resolved.record.system) {
+        saveToolState([name], 'deleted')
         return
       }
-      if (!saveToolState([name], 'deleted')) return
-      say(`tools · ${name} deleted · hidden from the agent · /tools restore ${name}`)
+      if (resolved.record.skill !== undefined) {
+        say(sharedTool)
+        return
+      }
+      if (!stdin.isTTY || !stdout.isTTY) {
+        say(red('tools · uninstall requires an interactive confirmation'))
+        return
+      }
+      try {
+        const api = await loadZ2q()
+        if (api.inspectToolInstallation === undefined || api.uninstallTool === undefined) {
+          say(red('tools · build the latest z2q-tool-sdk to enable uninstall'))
+          return
+        }
+        const installation = await api.inspectToolInstallation(config.cwd, name)
+        if (installation === undefined) {
+          say(resolved.record.installed ? sharedTool : `tools · ${name} is already uninstalled`)
+          return
+        }
+        const versions = installation.versions.map(({ version }) => version).join(', ')
+        const approved = await confirmConsoleAction(`Uninstall ${name} from disk? [y/N]`, () =>
+          say(`  versions ${versions} · ${literalText(installation.path)}`))
+        if (!approved) {
+          say('tools · uninstall cancelled')
+          return
+        }
+        try {
+          await api.uninstallTool(config.cwd, installation)
+        } finally {
+          await tools.reload()
+          refreshStatus()
+        }
+        const refreshed = tools.current
+        const remaining = refreshed.records.find(record => record.name === name)
+        if (refreshed.inventoryKnown && remaining?.state === 'deleted' && !remaining.installed) {
+          saveToolState([name], 'enabled')
+        }
+        say(`tools · ${name} uninstalled · removed ${String(installation.versions.length)} version(s)`)
+      } catch (error) {
+        say(red(`tools · ${literalText(error instanceof Error ? error.message : String(error))}`))
+      }
       return
     }
     if (verb === 'restore') {
@@ -6589,7 +6787,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       return 'continue'
     },
     '/help': () => {
-      printHelp(say)
+      printHelp(tail)
       return 'continue'
     },
     // A background child is session work, not conversation state: `/new`
@@ -6610,7 +6808,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         say(red('reboot · start Z1 through the z1 launcher to enable restarting'))
         return 'continue'
       }
-      restart = true
+      restart = { origin: 'manual' }
       await cancelChildrenForExit()
       return 'exit'
     },
@@ -6845,6 +7043,15 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   if (startupPlan.kind === 'ok') lastPlanRevision = startupPlan.plan.revision
   const reopenId = process.env['Z1_REOPEN_SESSION']
   if (reopenId !== undefined) switchSession(reopenId)
+  const resumeRunId = process.env['Z1_RESUME_RUN']
+  delete process.env['Z1_RESUME_RUN']
+  let resumePending = canReboot && resumeRunId !== undefined && currentSession !== undefined &&
+    currentSession.meta.id === reopenId && currentSession.meta.runs.at(-1) === resumeRunId &&
+    history.some(message => message.role === 'user' && !isHostMessage(message.content))
+  if ((resumeRunId !== undefined || process.env['Z1_RESUME_REQUESTED'] === '1') && !resumePending) {
+    say(red('reboot · could not resume because the saved turn is unavailable'))
+  }
+  delete process.env['Z1_RESUME_REQUESTED']
 
   // A terminal drag emits many SIGWINCH events; clear and repaint once.
   let resizeTimer: NodeJS.Timeout | undefined
@@ -6884,13 +7091,15 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
 
       // A trailing backslash continues on the next line in the readline path
       // (a pipe, or `Z1_TRAY=off`); the composer has a real newline key.
-      let line = ''
+      const resumeAfterRestart = resumePending
+      resumePending = false
+      let line = resumeAfterRestart ? REBOOT_CONTINUATION_PROMPT : ''
       let images: readonly DraftImage[] = []
-      if (composer !== undefined) {
+      if (!resumeAfterRestart && composer !== undefined) {
         const submission = await nextLine('')
         line = submission.text
         images = submission.images
-      } else {
+      } else if (!resumeAfterRestart) {
         for (;;) {
           const promptText = rl?.terminal === true ? (line.length === 0 ? dim('> ') : dim('… ')) : ''
           const { text: chunk } = await nextLine(promptText)
@@ -6913,7 +7122,11 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       // report is supplied privately in the turn's seed. The heading opens a
       // frame for the main agent's response without inventing a user message.
       const autoDelivery = line === AUTO_DELIVERY_LINE
-      if (autoDelivery) {
+      const automated = autoDelivery || resumeAfterRestart
+      if (resumeAfterRestart) {
+        tail.startTurn(REBOOT_CONTINUATION_ROW)
+        say('')
+      } else if (autoDelivery) {
         autoDeliveryQueued = false
         // The wake can be overtaken by a turn the user had already queued: that
         // turn drains the report (its seed is built later), so by the time this
@@ -6939,9 +7152,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       // and whose shape allows its own arguments splits; anything else is one
       // prompt, exactly as before. A `rest: true` command owns the lines below
       // it as arguments, so `/tools` + `off 3` is one command and never a prompt.
-      // An auto-delivery line is neither: it is the session's own prompt and
-      // must never reach the command table.
-      const split = autoDelivery
+      // An automated turn goes directly to the agent.
+      const split = automated
         ? undefined
         : splitCommandAndPrompt(
             line,
@@ -6949,12 +7161,12 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
             (name, args) => commandSpec(name)?.rest === true && restArguments(name, args),
           )
       if (autoDelivery) line = AUTO_DELIVERY_PROMPT
-      else if (split !== undefined) {
+      if (split !== undefined) {
         if ((await runCommand(split.command)) === 'exit') break
         // Nothing under the command: it was the whole submission.
         if (split.prompt.length === 0) continue
         line = split.prompt
-      } else {
+      } else if (!automated) {
         // Not a runnable command — but `/foo` on the first line with a question
         // under it is not nothing either. The dispatcher knows no `/foo`, so it
         // used to print "unknown command" and take the question down with it:
@@ -6975,14 +7187,14 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         }
       }
 
-      if (!autoDelivery && composer === undefined) images = pendingClipboardImages
+      if (!automated && composer === undefined) images = pendingClipboardImages
       if (images.length > 0 && !isVisionModel(model.provider, model.model, process.env)) {
         say(red(visionRefusal(model.provider, model.model, images.length)))
         composer?.restoreSubmission(line, images)
         continue
       }
-      if (!autoDelivery && composer === undefined) pendingClipboardImages = []
-      if (!autoDelivery && composer !== undefined) tail.printUser(line, true)
+      if (!automated && composer === undefined) pendingClipboardImages = []
+      if (!automated && composer !== undefined) tail.printUser(line, true)
       for (const image of images) {
         const { width, height } = image.content.header
         say(dim(`image · ${image.name} · ${width}×${height}`))
@@ -7001,15 +7213,22 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
         // `model` is the turn's own handle: the run passes it to the host hooks
         // that make a model call of their own (today `tool.create`), so a tool
         // proposal is billed and journaled like the turn that asked for it.
-        const handle = await runtime.beginRun({ approval, model, skills: emptySkillSurface() })
         // The first prompt of a conversation creates its session; later prompts
         // keep using it. A store failure returns undefined and the turn still runs.
         const activeSession = ensureSession()
+        const toolInstall = installForChat(activeSession?.meta.id)
+        const handle = await runtime.beginRun({
+          approval,
+          model,
+          skills: emptySkillSurface(),
+          ...(toolInstall === undefined ? {} : { toolInstall }),
+        })
         // From here until the turn settles, a child that ends cannot be in this
         // turn's seed (`drainSettled` already ran); it is remembered for the
         // automated delivery right after this turn. Inside the `try` because
         // it must be released on every path, including a `beginRun` throw.
         turnActive = true
+        activeSavedRunId = undefined
         try {
         const outcome = await runTurn(runtime, handle, model, history, line, progress, {
           forceCompact,
@@ -7036,7 +7255,9 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
                 },
           agents,
           images,
-          confirmReboot,
+          confirmReboot: rebootForChat(activeSession?.meta.id),
+          isRestarting: () => restart !== undefined,
+          ...(toolInstall === undefined ? {} : { toolInstall }),
         })
         forceCompact = false
         history = outcome.history
@@ -7049,6 +7270,10 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           activeSession === undefined
             ? true
             : saveTurn(activeSession, outcome.history, outcome.runId)
+        const savedRequest = currentSession?.messages.findLast(message => message.role === 'user')
+        const savedCurrentTurn =
+          kept && currentSession?.meta.runs.at(-1) === outcome.runId && savedRequest?.content === line
+        recordRestartCheckpoint(savedCurrentTurn ? outcome.runId : undefined)
         if (!restart && activeSession !== undefined) {
           // Only a new, unnamed session gets an AI title; a loaded transcript
           // keeps the name it already has.
@@ -7107,7 +7332,17 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       await runtime.close()
     }
   }
-  if (restart) await notifyLauncher(currentSession?.meta.id, modelPinned ? modelLabel(model) : undefined)
+  if (restart) {
+    const sessionId = currentSession?.meta.id
+    await notifyLauncher({
+      sessionId,
+      model: modelPinned ? modelLabel(model) : undefined,
+      ...(restart.origin === 'agent' ? {
+        resumeRequested: true,
+        resumeRunId: restart.sessionId === sessionId ? restart.resumeRunId : undefined,
+      } : {}),
+    })
+  }
 }
 
 const options = parseArgs()

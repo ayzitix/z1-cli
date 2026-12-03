@@ -261,6 +261,7 @@ for (const mode of ['compact', 'medium'] as const) {
   const long = entryOf({ output: 'y'.repeat(MAX_SUBAGENT_OUTPUT_TEXT + 500), outcome: 'completed' })
   render(long, 'medium')
   assert.equal(long.output?.length, MAX_SUBAGENT_OUTPUT_TEXT + 500, 'the entry keeps the whole answer')
+  assert.ok(deliveredBlock({ entry: long }).endsWith(long.output!))
 }
 
 console.log('PASS: agents-output (compact one row, medium block, full = model seed; same seed in every mode)')

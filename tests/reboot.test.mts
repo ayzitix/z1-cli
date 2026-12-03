@@ -33,7 +33,30 @@ assert.match(JSON.stringify(await accepted.tools.call('reboot', { reason: 'Reloa
 await assert.rejects(accepted.tools.call('shell', {}), /No additional tool/)
 assert.match((await accepted.llm.chat(request)).message.content, /Restarting/)
 assert.equal(modelCalls, 1)
+let installed = false
+const installing = withReboot({
+  ...tools,
+  async call(name) {
+    if (name === 'tool.install') installed = true
+    return 'ran tool'
+  },
+}, llm, undefined, () => installed)
+assert.equal(await installing.tools.call('tool.install', { proposalId: 'test' }), 'ran tool')
+await assert.rejects(installing.tools.call('read', {}), /No additional tool/)
+assert.match((await installing.llm.chat(request)).message.content, /Restarting/)
+assert.equal(modelCalls, 1)
 assert.deepEqual(parseRestartMessage({ type: 'z1.reboot', sessionId: 's_20261201T153040-3e861a' }), {
   type: 'z1.reboot', sessionId: 's_20261201T153040-3e861a',
 })
 assert.equal(parseRestartMessage({ type: 'z1.reboot', sessionId: '../other' }), undefined)
+const resumeRunId = 'run_a2cc5627-8fcb-45b2-afc9-eabe5046c037'
+const autoResume = { type: 'z1.reboot', sessionId: 's_20261201T153040-3e861a', resumeRunId }
+assert.deepEqual(parseRestartMessage(autoResume), autoResume)
+assert.deepEqual(parseRestartMessage({ ...autoResume, resumeRequested: true }), { ...autoResume, resumeRequested: true })
+assert.deepEqual(parseRestartMessage({ type: 'z1.reboot', resumeRequested: true }), {
+  type: 'z1.reboot', resumeRequested: true,
+})
+assert.equal(parseRestartMessage({ ...autoResume, resumeRequested: 'true' }), undefined)
+assert.equal(parseRestartMessage({ type: 'z1.reboot', resumeRunId }), undefined)
+assert.equal(parseRestartMessage({ ...autoResume, resumeRunId: true }), undefined)
+assert.equal(parseRestartMessage({ ...autoResume, resumeRunId: '../other' }), undefined)

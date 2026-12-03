@@ -127,6 +127,22 @@ assert.equal(shortError('  exit   1  '), 'exit 1', 'runs of whitespace collapse'
   assert.ok(!line.includes('"'), 'no JSON quotes')
 }
 
+// --------------------------- help follows the terminal width
+{
+  const model = { command: '/model', args: '<provider/model>', description: 'Switch the model' }
+  const context = { command: '/context', description: 'Show context usage' }
+  const [modelRow] = layoutTranscriptLine(model, 80, true).map(stripAnsi)
+  const [contextRow] = layoutTranscriptLine(context, 80, true).map(stripAnsi)
+  assert.equal(modelRow.indexOf('Switch'), contextRow.indexOf('Show'))
+  assert.deepEqual(layoutTranscriptLine(model, 38, false), ['  /model <provider/model>', '    Switch the model'])
+
+  const clipboard = { command: '/paste', description: 'Attach an image from the Windows clipboard' }
+  assert.deepEqual(
+    layoutTranscriptLine(clipboard, 32, true).map(row => stripAnsi(row).trimEnd()),
+    ['  /paste', '    Attach an image from the', '    Windows clipboard'],
+  )
+}
+
 // --------------------------- the result row is not telemetry
 
 // `✓ 408ms · 163 B` answers a question nobody asked; `Read 7 lines` is the

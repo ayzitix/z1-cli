@@ -98,6 +98,7 @@ const subagent = await load<typeof import('@z1/subagent')>('subagent')
 const node = await load<typeof import('@z1/node')>('node')
 const nodeHost = await load<typeof import('@z1/node-host')>('node-host')
 const mcp = await load<typeof import('@z1/mcp')>('mcp')
+const installedTools = await load<typeof import('@z1/installed-tools')>('installed-tools')
 
 export const { createRuntime, loadRuntimeConfig } = bootstrap
 export const { buildAgentGraph } = agent
@@ -111,6 +112,8 @@ export type { McpServerSpec } from '@z1/mcp'
 export const { graphDigest } = graph
 export const { SessionClearedError, SessionTooNewError, createSessionStore, findRepoRoot } = bootstrap
 export const { resolveSessionRoot } = bootstrap
+export const { createToolInstallSession } = bootstrap
+export const { loadZ2q } = installedTools
 export const { discoverSkills, emptySkillSurface, renderSkillResult } = bootstrap
 export const {
   SUBAGENT_TOOL_NAME,
@@ -120,11 +123,13 @@ export const {
   denyApprovalService,
   resolveToolGrant,
   restrictToolService,
+  subagentBudgetFor,
   subagentToolSchema,
   withSubagentTool,
 } = subagent
 
 export type { Runtime, RunHandle, Session, SessionStore, SessionSummary, SkillRecord } from '@z1/bootstrap'
+export type { ToolInstallSession } from '@z1/bootstrap'
 export type { ChatMessage, ImagePart, Json, ModelHandle } from '@z1/node'
 export type { ApprovalService, ArtifactService, RunEvent, RunResult, ToolService } from '@z1/runtime'
 export type {

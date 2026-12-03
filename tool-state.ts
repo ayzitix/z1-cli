@@ -50,7 +50,7 @@ export type ToolSchema = Awaited<ReturnType<ToolService['list']>>[number]
  * every run that has a workspace. Host schemas such as `subagent` are system by
  * construction and are added from the constructor argument.
  */
-const SYSTEM_TOOL_NAMES: ReadonlySet<string> = new Set(['tool.create', 'env.keys'])
+const SYSTEM_TOOL_NAMES: ReadonlySet<string> = new Set(['tool.create', 'tool.install', 'env.keys'])
 
 /**
  * The system tools that are not only undeletable but **always on**: `off` is
@@ -366,7 +366,7 @@ export class ToolState {
             ok: false,
             message:
               `tools · ${which} ${system.length === 1 ? 'is a' : 'are'} system tool${system.length === 1 ? '' : 's'}: it cannot be deleted · ` +
-              '/tools off hides it from the agent · Z1_TOOL_CREATOR=0 removes tool.create entirely',
+              '/tools off hides it from the agent · Z1_TOOL_CREATOR=0 disables the creator tools',
           }
         }
       }

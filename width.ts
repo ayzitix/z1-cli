@@ -109,6 +109,22 @@ const glyphs = (text: string): Glyph[] => {
   return out
 }
 
+/** Split plain text around a half-open range of terminal cells. */
+export function splitCellRange(text: string, start: number, end: number): [string, string, string] {
+  let column = 0
+  let before = ''
+  let selected = ''
+  let after = ''
+  for (const glyph of glyphs(stripAnsi(text))) {
+    const next = column + glyph.cells
+    if (next <= start) before += glyph.text
+    else if (column >= end) after += glyph.text
+    else selected += glyph.text
+    column = next
+  }
+  return [before, selected, after]
+}
+
 /** The cells available to content when `width` cells also hold an ellipsis. */
 const budgetFor = (width: number): number => Math.max(0, width - 1)
 

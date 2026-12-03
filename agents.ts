@@ -215,8 +215,7 @@ export const deliveredBlock = (input: {
   if (source === undefined) {
     lines.push('output: (the subagent produced no text)')
   } else {
-    lines.push('', answer === undefined ? 'last text from the subagent:' : 'output:', ...neutraliseChildText(truncateOutput(source)).split('\n'))
-    if (source.length > MAX_SUBAGENT_OUTPUT_TEXT) lines.push('[truncated]')
+    lines.push('', answer === undefined ? 'last text from the subagent:' : 'output:', neutraliseChildText(source))
   }
   return lines.join('\n')
 }

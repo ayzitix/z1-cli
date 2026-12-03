@@ -168,7 +168,12 @@ assert.match(
 )
 assert.match(
   source,
-  /const split = autoDelivery\s*\?\s*undefined\s*:\s*splitCommandAndPrompt\(/,
+  /const automated = autoDelivery \|\| resumeAfterRestart/,
+  'subagent delivery and restart continuation share the automated turn path',
+)
+assert.match(
+  source,
+  /const split = automated\s*\?\s*undefined\s*:\s*splitCommandAndPrompt\(/,
   'an automated turn is never dispatched as a command',
 )
 // A one-shot does not enable it: `interactive()` is the only surface with a

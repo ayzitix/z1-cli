@@ -23,6 +23,8 @@ import {
   SUBAGENT_TOOL_NAME,
   createSubagentTool,
   denyApprovalService,
+  subagentBudgetFor,
+  subagentToolSchema,
   withSubagentTool,
 } from './sdk.ts'
 import type {
@@ -40,11 +42,20 @@ import type {
   SubagentTool,
   SubagentToolResult,
   ToolService,
+  ToolInstallSession,
 } from './sdk.ts'
-import type { ToolSnapshot } from './tool-state.ts'
+import type { ToolSchema, ToolSnapshot } from './tool-state.ts'
 import { BrowserSession, browserToolSchemas } from './browser.ts'
 import { windowToolSchemas, withWindowScreenshot } from './images.ts'
 import { rebootSchema, withReboot } from './reboot.ts'
+
+const { timeMinutes: _timeMinutes, ...sessionToolProperties } =
+  subagentToolSchema.parameters['properties'] as Record<string, Json>
+
+export const sessionSubagentToolSchema: ToolSchema = {
+  ...subagentToolSchema,
+  parameters: { ...subagentToolSchema.parameters, properties: sessionToolProperties },
+}
 
 /** The parts of the bootstrap runtime the delegation host needs. */
 export type SubagentRuntime = Pick<Runtime, 'beginRun' | 'journal'>
@@ -103,6 +114,8 @@ export interface ComposeSubagentOptions {
   readonly workspace?: string
   readonly vision?: boolean
   readonly confirmReboot?: (reason: string) => Promise<boolean>
+  readonly toolInstall?: ToolInstallSession
+  readonly isRestarting?: () => boolean
   /**
    * The parent turn's `AbortController.signal`. Aborting it (Ctrl-C, Escape)
    * cancels that turn's child as a `cancelled` run instead of letting it run
@@ -255,12 +268,19 @@ export async function composeSubagentService(
       // Observation only.
     }
   }
+  const host = subagentHost(options.runtime)
+  const toolInstall = options.toolInstall
   const tool = createSubagentTool({
     model: options.model,
-    host: subagentHost(options.runtime),
+    host: toolInstall === undefined ? host : {
+      ...host,
+      beginRun: overrides => options.runtime.beginRun({ ...overrides, toolInstall }),
+    },
+    budget: subagentBudgetFor(host),
     inventory,
+    timeBudgetMs: null,
     prepareRun: (run, signal) => {
-      if (launchTools.length === 0) return run
+      if (launchTools.length === 0 && options.isRestarting === undefined) return run
       const workspace = options.workspace ?? process.cwd()
       const browser = browserToolSchemas.some(schema => launchTools.includes(schema))
         ? new BrowserSession(workspace) : undefined
@@ -281,7 +301,7 @@ export async function composeSubagentService(
       })
       const interactive = browser?.withTools(screenshot, capabilities) ?? screenshot
       const services = withReboot(interactive, run.services.llm,
-        launchTools.includes(rebootSchema) ? options.confirmReboot : undefined)
+        launchTools.includes(rebootSchema) ? options.confirmReboot : undefined, options.isRestarting)
       return {
         registry: run.registry,
         services: { ...run.services, ...services },
@@ -355,7 +375,7 @@ export async function composeSubagentService(
     },
   })
   const inner: SubagentTool = {
-    schema: tool.schema,
+    schema: sessionSubagentToolSchema,
     async call(args: Json) {
       const description = descriptionOf(args)
       const mode = waitOf(args) ? 'wait' : 'background'
