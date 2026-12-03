@@ -72,6 +72,15 @@ $env:Z1_SDK_REPO = "C:\path\to\z1-sdk"
 .\z1.cmd --once "hello"
 ```
 
+On Windows, run `z1.cmd --setup-font` once to install the bundled OpenMono Nerd
+fonts for your account and add the **Z1 (OpenMono)** profile to Windows Terminal.
+Open that profile from the new-tab menu, or run `wt new-tab -p "Z1 (OpenMono)"`.
+Setup works offline and gives the Z1 profile its own font setting.
+
+The bundle contains the unmodified regular, bold, italic and bold italic
+TrueType fonts from [OpenMono Nerd 1.001](https://github.com/anomalyco/openmono/releases/tag/v1.001).
+The font license is included in [fonts/OFL.txt](fonts/OFL.txt).
+
 Without a launcher, run the file directly (the runtime config keeps the
 `@z1/*` type-only imports out of module resolution):
 
@@ -99,54 +108,45 @@ A pipe works too:
 printf 'summarise this repo\n/exit\n' | z1
 ```
 
-## Browser previews and background servers
+## Browser and background servers
 
-`browser.use` runs the official Microsoft Playwright MCP. Run `npm ci` in the
-`z1-cli` checkout to install the pinned dependency. It launches Chrome by
-default. Set `Z1_BROWSER_CHANNEL=msedge` for Edge or set it to `chromium` after
-installing Playwright Chromium with `npx playwright install chromium`.
-
-The browser starts on the first `open` action. It uses a fresh isolated
-context without loading your everyday browser profile, cookies or tabs.
-It stays open between turns in the same conversation. Closing the browser,
-switching, clearing or starting a conversation, or exiting the CLI discards
-the browser session.
+`browser.use` is the system tool for browsing, manual handoff, and development.
+On Windows x64, the first `open` or `handoff` downloads a pinned official
+BrowserOS Neo release, checks its SHA-256 digest, and extracts the browser to
+`native/browser-navigator/browseros-neo/`. It uses about 500 MiB unpacked.
+The main browser stores its profile in `.z1/browser/profile` in the workspace,
+including cookies and site data. Closing Z1 or switching browser modes keeps
+that profile. Subagents use temporary profiles. Z1 defaults Neo's browser
+interface to dark, respects a saved Appearance choice, and requests a dark
+theme from websites. Run `npm ci` in the Z1 CLI checkout to install the
+Playwright library that drives Neo.
 
 | Action | Arguments and behavior |
 | --- | --- |
-| `open` | `url` (HTTP or HTTPS). Set `headless: true` for internal checks or `devtools: true` for visible Chromium DevTools. Changing either mode starts a fresh browser. |
-| `snapshot` | Read the page and its interactive element references. |
-| `resize` | `width` and `height` in CSS pixels for the viewport. In headed mode on Windows, also resize the outer browser window in screen pixels. |
-| `console`, `network` | Read browser console messages or network requests. `console` accepts `level`. |
-| `evaluate` | Run `expression` as JavaScript in the page context. |
-| `click`, `type`, `press` | Use `target` (and `text` for `type`) or a keyboard `key` for `press`. |
-| `tabs` | Set `tabAction` to `list`, `new`, `select`, or `close`. Use `index` to select a tab or `url` to open one. |
-| `screenshot` | Save a PNG to `.z1/screenshots/` and attach it for a vision model. |
-| `close` | Close the browser and discard its session state. |
+| `open` | Pass an HTTP(S) `url`. New sessions are headless by default. Set `headless: false` for a visible window or `devtools: true` for Chromium DevTools. |
+| `status` | Check whether Neo is ready, closed, or in a manual handoff without launching a browser. |
+| `navigate`, `back`, `forward`, `reload` | Work in the current tab without changing the browser profile. Pass `url` for `navigate`. |
+| `snapshot` | Read text and CSS selectors. Each call returns up to 8,000 characters. If `truncated` is true, pass `nextOffset` as `offset` to read the rest. |
+| `click`, `fill`, `type`, `select`, `press` | Use a recent CSS `selector` or `target`. Pass `value` for fill/select, `text` for type, or a `key` for press. |
+| `tabs` | List, open, select, or close tabs with `tabAction`. Pass `index` for selection and optionally `url` for a new tab. |
+| `resize` | Set the viewport with `width` and `height`. In a visible session, also resize the browser window. |
+| `console`, `network`, `evaluate` | Inspect recent console or network activity, or run `expression` in the current page. |
+| `screenshot` | Use when the snapshot omits needed details or the task depends on layout or appearance. Saves a PNG to `.z1/screenshots/` and attaches it for a vision model. |
+| `handoff` | In an interactive main chat, pass a `reason` and optionally a `url` for a manual step. Finish in the visible browser and select **Continue** in Z1. |
+| `close` | End the current browser session and keep the main workspace profile. |
 
-For a dev server or watcher, start the executable with
-`background.start` and check its output with `background.output`. Bind local
-previews to loopback. The Windows broker rejects common unmanaged launchers
-such as `cmd /c start` and PowerShell `Start-Process`.
+A handoff from headless mode reopens the URL in a visible browser with the
+same main workspace profile.
+Once resumed, the agent uses that same visible session. **Cancel** or Esc
+closes the handoff window.
 
-[Playwright MCP](https://github.com/microsoft/playwright-mcp)
+For a dev server or watcher, start the executable with `background.start` and
+check its output with `background.output`. Bind local previews to loopback.
 
-### Browser Navigator
+[BrowserOS Neo release and source](https://github.com/browseros-ai/BrowserOS/releases/tag/browserclaw/v0.52.0)
 
-`browser.navigator` is Z1's embedded Obscura engine for public websites. It runs
-headless with a fresh, in-memory profile and communicates with Z1 over local
-process pipes. It uses no MCP server, extension, or existing browser profile.
-
-Start with `open` and an HTTP(S) URL, then call `snapshot` to get page text and
-element selectors. Use `click`, `fill`, or `select` with a unique CSS selector.
-`close` clears the browser session. Each chat and subagent has its own session.
-Use `browser.use` for local previews or visible browser windows. If a website
-requires manual sign-in or verification, Z1 can share the URL and the step
-that needs your attention.
-
-Build the engine once from the CLI checkout with `npm run build:obscura`.
-See the [native build instructions](native/obscura/README.z1.md) for toolchain
-requirements and source provenance.
+Confirmation menus open on **No**. Use the arrow keys or Tab to change
+the selection, Enter to confirm, or Esc to cancel.
 
 In the default fullscreen chat on Windows, drag over transcript text and
 release the mouse button to copy it to the clipboard. The selection includes
@@ -210,9 +210,9 @@ context is capped at 32 KiB.
 
 `tool.create` reviews and builds a proposal. In an interactive Z1 chat, the
 agent can pass its proposal ID to `tool.install`. The terminal shows the tool
-version and requested permissions. Press **y** to install the approved build
+version and requested permissions. Choose **Yes** to install the approved build
 and automatically restart Z1. The launcher reopens the saved chat and resumes
-the task from the conversation and tool results. Press **n** or **Esc** to decline.
+the task from the conversation and tool results. Choose **No** or press **Esc** to decline.
 
 When calling `tool.create`, describe the new tool's arguments, defaults and
 expected JSON in `purpose`. Pass each sample as the argument object the tool will

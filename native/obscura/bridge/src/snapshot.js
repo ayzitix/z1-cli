@@ -1,17 +1,38 @@
-(() => {
+(offset) => {
+    const textLimit = 8000;
     const ignored = 'script, style, template, noscript, [hidden], [aria-hidden="true"]';
     const pageText = () => {
-        if (!document.body) return '';
+        if (!document.body) return { text: '', truncated: false, nextOffset: null };
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let skip = offset - 1;
+        let remaining = textLimit;
+        let seenText = false;
         let text = '';
-        while (text.length < 8000 && walker.nextNode()) {
+        while (walker.nextNode()) {
             const node = walker.currentNode;
             if (node.parentElement?.closest(ignored)) continue;
             const words = node.textContent.trim().replace(/\s+/g, ' ');
-            if (words) text += (text ? ' ' : '') + words;
+            if (!words) continue;
+            const segment = seenText ? ' ' + words : words;
+            seenText = true;
+            for (const character of segment) {
+                if (skip > 0) {
+                    skip--;
+                    continue;
+                }
+                if (remaining === 0) {
+                    return { text, truncated: true, nextOffset: offset + textLimit };
+                }
+                text += character;
+                remaining--;
+            }
         }
-        return text.slice(0, 8000);
+        return { text, truncated: false, nextOffset: null };
     };
+    const { text, truncated, nextOffset } = pageText();
+    const page = { offset, textLimit, truncated, nextOffset, text };
+    if (offset !== 1) return page;
+
     const selectorFor = (element) => {
         const segments = [];
         for (let node = element; node.parentElement; node = node.parentElement) {
@@ -24,7 +45,7 @@
         'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"]'
     )).filter((element) => !element.closest(ignored));
     return {
-        text: pageText(),
+        ...page,
         controls: controls.slice(0, 60).map((element) => ({
             tag: element.localName,
             label: (element.getAttribute('aria-label') || element.labels?.[0]?.textContent ||
@@ -40,4 +61,4 @@
         })),
         remainingControls: Math.max(0, controls.length - 60),
     };
-})()
+}

@@ -92,8 +92,7 @@ import { type ToolState } from './tool-policy.ts'
 import { ToolState as ToolStore } from './tool-state.ts'
 import { activeSkillText, listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
 import { checkDraftImages, readAttachment, readClipboard, storeDraftImage, windowToolSchemas, withWindowScreenshot } from './images.ts'
-import { BrowserSession, browserToolSchemas } from './browser.ts'
-import { ObscuraSession, navigatorSchema } from './browser-navigator.ts'
+import { BrowserSession, browserToolSchemas, type ConfirmBrowserHandoff } from './browser.ts'
 import type { DraftImage } from './images.ts'
 import { composeSubagentService, sessionSubagentToolSchema } from './subagent-host.ts'
 import { notifyLauncher, REBOOT_CONTINUATION_PROMPT, REBOOT_CONTINUATION_ROW, rebootSchema, withReboot } from './reboot.ts'
@@ -228,6 +227,11 @@ const literalText = (text: string): string =>
 
 const padTo = (text: string, width: number): string =>
   `${text}${' '.repeat(Math.max(0, width - displayCells(text)))}`
+
+type ChoiceLabels = readonly [negative: string, affirmative: string]
+const defaultChoiceLabels: ChoiceLabels = ['No', 'Yes']
+const confirmationChoices = (yes: boolean, [negative, affirmative] = defaultChoiceLabels): string =>
+  yes ? `  ${negative}   ❯ ${affirmative}` : `❯ ${negative}     ${affirmative}`
 
 /** Draw a square-cornered box with a one-cell inset. */
 const box = (lines: readonly string[], width: number): string => {
@@ -520,7 +524,7 @@ class Composer {
   private draftRevision = 0
   private cursor = 0
   private busy = false
-  private asking: { label: string; resolve: (answer: string) => void } | undefined
+  private asking: { label: string; resolve: (answer: string) => void; choice?: boolean; choiceLabels?: ChoiceLabels } | undefined
   private askStash: { value: string; cursor: number } | undefined
   /**
    * A transient message ("3 commands") from Tab or a dismissed menu. It is
@@ -598,15 +602,27 @@ class Composer {
   }
 
   /** Show `label` in the footer and resolve with the next submitted line. */
-  ask(label: string): Promise<string> {
+  ask(label: string, choose = false, signal?: AbortSignal, choiceLabels?: ChoiceLabels): Promise<string> {
     // Only one question can be shown at a time. Today the caller is
     // sequential, but an overlapping approval would otherwise overwrite
     // `asking` and leave the first promise pending forever (a deadlocked
     // console), so resolve the abandoned one as a denial first.
     this.endAsk('')
+    if (signal?.aborted) return Promise.resolve('')
     return new Promise(resolve => {
       this.askStash = { value: this.value, cursor: this.cursor }
-      this.asking = { label, resolve }
+      const cancel = (): void => { if (this.asking === question) this.endAsk('') }
+      const question = {
+        label,
+        resolve: (answer: string) => {
+          signal?.removeEventListener('abort', cancel)
+          resolve(answer)
+        },
+        ...(choose ? { choice: false } : {}),
+        ...(choiceLabels === undefined ? {} : { choiceLabels }),
+      }
+      this.asking = question
+      signal?.addEventListener('abort', cancel, { once: true })
       this.value = ''
       this.cursor = 0
       this.changed()
@@ -988,6 +1004,12 @@ class Composer {
 
   private keyChar(char: string): void {
     const code = char.charCodeAt(0)
+    if (this.asking?.choice !== undefined) {
+      if (code === 13) return this.submit()
+      if (code === 3 || code === 4) return this.endAsk('')
+      if (code === 9) return this.key('right')
+      return
+    }
     if (this.agentsMenu !== undefined) {
       // The overlay owns the keyboard: typing cannot edit the draft under it.
       if (code === 13) return this.openAgentNow()
@@ -1067,6 +1089,14 @@ class Composer {
   }
 
   private key(name: string): void {
+    if (this.asking?.choice !== undefined) {
+      if (name === 'escape') return this.endAsk('')
+      if (['up', 'down', 'left', 'right'].includes(name)) {
+        this.asking.choice = !this.asking.choice
+        this.changed()
+      }
+      return
+    }
     if (this.agentsMenu !== undefined) {
       // The overlay owns the keyboard; the draft below never moves or edits.
       switch (name) {
@@ -1137,6 +1167,7 @@ class Composer {
   }
 
   private escape(): void {
+    if (this.asking?.choice !== undefined) return this.endAsk('')
     if (this.agentsMenu !== undefined) {
       // Closing is the whole action: the draft is left byte-identical, and the
       // next Escape is not the first press of "clear the draft".
@@ -1254,7 +1285,7 @@ class Composer {
 
   private submit(): void {
     if (this.asking !== undefined) {
-      this.endAsk(this.value)
+      this.endAsk(this.asking.choice === undefined ? this.value : this.asking.choice ? 'y' : 'n')
       return
     }
     if (this.agentsMenu !== undefined) {
@@ -1734,6 +1765,7 @@ class Composer {
 
   private insert(text: string): void {
     if (
+      this.asking?.choice !== undefined ||
       this.toolsMenu !== undefined ||
       this.sessionsMenu !== undefined ||
       this.viewMenu !== undefined ||
@@ -2008,6 +2040,13 @@ class Composer {
       // The caret at the end of a full row can occupy the right padding cell.
       return `${edge} ${marker} ${padTo(body, textWidth + 1)}${edge}`
     })
+    const choice = this.asking?.choice
+    if (choice !== undefined) {
+      const labels = this.asking?.choiceLabels ?? defaultChoiceLabels
+      const choices = confirmationChoices(choice, labels)
+      const options = displayCells(choices) > width - 4 ? `❯ ${labels[choice ? 1 : 0]}` : choices
+      input.splice(0, input.length, `${edge} ${padTo(clip(options, width - 4), width - 4)} ${edge}`)
+    }
     const borderNote = this.notice?.placement === 'border' && Date.now() < this.notice.until
       ? ` ${clip(this.notice.text, width - 5)} `
       : ''
@@ -2027,7 +2066,7 @@ class Composer {
     let after = ''
     if (this.asking !== undefined) {
       // A question owns the row: an approval must be readable before the status.
-      left = clip(hint, available)
+      left = clip(choice === undefined ? hint : `${hint}  ·  ←/→ choose · Enter · Esc`, available)
     } else if (hintCells > 0 && statusCells > 0 && hintCells + statusCells + 2 <= available) {
       // The happy path: hint on the left, session status on the right.
       left = hint
@@ -2064,6 +2103,7 @@ class Composer {
       status,
       this.busy ? '1' : '0',
       this.asking?.label ?? '',
+      String(choice),
       this.hint(menu.open),
       borderNote,
       menu.open ? `${String(menu.index)}:${menuLines.join('\n')}` : '',
@@ -4041,12 +4081,10 @@ const printHelp = (tail: Tail): void => {
   tail.printRows([...rows, ''])
 }
 
-/** Prompt for a y/N decision; `--once` has no terminal, so it always rejects. */
-const consoleApproval = (ask: (question: string) => Promise<string>): ApprovalService => ({
+const consoleApproval = (confirm: (question: string) => Promise<boolean>): ApprovalService => ({
   async request(request) {
     const detail = request.target ? ` ${request.target}` : ''
-    const answer = await ask(`approve ${request.action}${detail}? [y/n]`)
-    return answer.trim().toLowerCase().startsWith('y') ? 'allowed-once' : 'rejected'
+    return await confirm(`Approve ${literalText(request.action + detail)}?`) ? 'allowed-once' : 'rejected'
   },
 })
 
@@ -4137,7 +4175,7 @@ const runTurn = async (
     isRestarting?: () => boolean
     toolInstall?: ToolInstallSession
     browser: BrowserSession
-    obscura: ObscuraSession
+    confirmBrowserHandoff?: ConfirmBrowserHandoff
   },
 ): Promise<TurnResult> => {
   const maxSteps = options.maxSteps ?? stepLimit(process.env['Z1_MAX_STEPS'])
@@ -4164,7 +4202,7 @@ const runTurn = async (
     options.toolState ??
     new ToolStore(
       () => handle.services.tools.list(),
-      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
       () => listWorkspaceSkills(options.cwd ?? process.cwd()),
     )
   const snapshot = await tools.reload(() => handle.services.tools.list())
@@ -4303,10 +4341,11 @@ const runTurn = async (
     vision,
     signal: controller.signal,
   })
-  const browserCall = {
+  let browserAttemptFailed = false
+  const interactiveTools = options.browser.withTools(windowTools, {
     signal: controller.signal, artifacts: handle.services.artifacts, vision,
-  }
-  const interactiveTools = options.obscura.withTools(options.browser.withTools(windowTools, browserCall), controller.signal)
+    onResult: ok => { browserAttemptFailed = !ok },
+  }, options.confirmBrowserHandoff)
   const reboot = withReboot(interactiveTools, handle.services.llm, options.confirmReboot, options.isRestarting)
   const serviceTools = tools.guard(reboot.tools)
 
@@ -4326,11 +4365,6 @@ const runTurn = async (
     model,
     maxSteps,
     system: [
-      // First, because it is about this very turn: the SDK core states the rule
-      // in the abstract ("the user's language") and a small model read an
-      // English answer into an English prompt instead. Naming the language of
-      // the message it is answering removes that reading.
-      languageHintText(userRequest) ?? '',
       ...(prompt === REBOOT_CONTINUATION_PROMPT
         ? ['Finish the saved user request now. If the restart followed a tool installation, check the current tool inventory and verify the installed tool as needed. Give the user a visible update or result.']
         : []),
@@ -4349,6 +4383,9 @@ const runTurn = async (
       // The project's own rules, in the same slot.
       projectText,
       skillsText,
+      // Keep this turn's language instruction after the workspace and tool
+      // context, next to the user request the model is about to answer.
+      languageHintText(userRequest),
     ]
       .filter(Boolean)
       .join('\n\n'),
@@ -4536,6 +4573,9 @@ const runTurn = async (
   const output = reply.text
   if (result.status === 'completed' && !handOff && modelStopReason === 'length') {
     progress.print(yellow('Response reached the model output limit. Say "continue" to resume.'))
+  }
+  if (result.status === 'completed' && browserAttemptFailed) {
+    progress.print(yellow('The last browser action failed. No further browser action succeeded this turn.'))
   }
 
   progress.settle(result.status, result.error)
@@ -4836,11 +4876,10 @@ const oneShot = async (
   // reported instead of silently hanging the run.
   const handle = await runtime.beginRun({ approval: quietApproval(progress), model, skills: emptySkillSurface() })
   const browser = new BrowserSession(config.cwd)
-  const obscura = new ObscuraSession()
   try {
     const toolState = new ToolStore(
       () => handle.services.tools.list(),
-      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema],
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas],
       () => listWorkspaceSkills(config.cwd),
     )
     if (split !== undefined) {
@@ -4866,7 +4905,6 @@ const oneShot = async (
       images,
       cwd: config.cwd,
       browser,
-      obscura,
       sessionRoot: probableSessionRoot(config.cwd),
       agents,
     })
@@ -4887,7 +4925,7 @@ const oneShot = async (
     return outcome.status === 'completed' ? 0 : 1
   } finally {
     try {
-      await Promise.all([browser.close(), obscura.close()])
+      await browser.close()
     } finally {
       await handle.dispose()
       await runtime.close()
@@ -5019,7 +5057,6 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   let modelPinned = explicitModel !== undefined && explicitModel.trim().length > 0
   const config = loadRuntimeConfig({ cwd: process.cwd(), env: process.env, overrides: { live: true } })
   const browser = new BrowserSession(config.cwd)
-  const obscura = new ObscuraSession()
   const runtime = await createRuntime(config)
   // This session's delegated children, for `/agents`. In memory on purpose:
   // the registry is read-side, and `RunRecord.parentRunId` is fork lineage
@@ -5070,7 +5107,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   }
   const tools = new ToolStore(
     probeTools,
-    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, navigatorSchema, ...(canConfirmReboot ? [rebootSchema] : [])],
+    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
     () => listWorkspaceSkills(config.cwd),
   )
   const toolOrdinal = (name: string): number | undefined => {
@@ -5108,7 +5145,6 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   const say = (line = ''): void => tail.print(line)
   const resetBrowser = (): void => {
     void browser.close().catch((error: unknown) => say(red(`browser · ${error instanceof Error ? error.message : String(error)}`)))
-    void obscura.close()
   }
   // Same startup reaper as `--once`: rows from a dead process are `failed`,
   // rows this or another live process started after `processStart` are left
@@ -5202,7 +5238,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
    * because the conversation is still here, in `history`.
    */
   const forgetLiveConversation = (): void => {
-    void obscura.close()
+    void browser.close().catch(() => {})
     currentSession = undefined
     history = []
     lastContext = undefined
@@ -5599,7 +5635,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       })
     } catch (error) {
       if (error instanceof SessionClearedError) {
-        void obscura.close()
+        void browser.close().catch(() => {})
         // The transcript's generation moved on while this turn ran, so it was
         // cleared elsewhere: another z1 process on this repository, or a
         // hand-edited file. (`/clear` here cannot be it — a turn owns the
@@ -5665,7 +5701,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     // and `history` already holds it, so the conversation continues in memory
     // under a fresh session on the next prompt rather than being thrown away.
     // The saved bytes stay on disk untouched.
-    void obscura.close()
+    void browser.close().catch(() => {})
     currentSession = undefined
     say(red('session · saved this turn, but the session can no longer be read'))
     say(
@@ -5826,40 +5862,69 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     say(dim(question))
     return composer.ask(question)
   }
-  const approval = consoleApproval(askLine)
   let restart: { origin: 'manual' } | { origin: 'agent'; sessionId?: string; resumeRunId?: string } | undefined
   let activeSavedRunId: string | undefined
-  const confirmConsoleAction = async (question: string, show: () => void): Promise<boolean> => {
+  const chooseWithoutComposer = (question: string, signal?: AbortSignal, labels?: ChoiceLabels): Promise<boolean> => new Promise(resolve => {
+    // The readline editor normally consumes the same raw key events.
+    const listeners = stdin.listeners('keypress')
+    for (const listener of listeners) stdin.removeListener('keypress', listener as (...args: unknown[]) => void)
+    let answer = false
+    const render = (): void => {
+      const options = confirmationChoices(answer, labels)
+      stdout.write(`\r${clip(`${options}  ·  ←/→ choose · Enter · Esc`, terminalColumns() - 1)}\x1b[K`)
+    }
+    const finish = (result: boolean): void => {
+      stdin.removeListener('keypress', onKey)
+      rl?.removeListener('close', cancel)
+      signal?.removeEventListener('abort', cancel)
+      if (!closed) for (const listener of listeners) stdin.on('keypress', listener as (...args: unknown[]) => void)
+      stdout.write('\r\x1b[K')
+      resolve(result)
+    }
+    const cancel = (): void => finish(false)
+    const onKey = (_: string, key?: { name?: string; ctrl?: boolean }): void => {
+      if (key === undefined) return
+      if (key.name === 'escape' || (key.ctrl && (key.name === 'c' || key.name === 'd'))) return cancel()
+      if (key.name === 'return' || key.name === 'enter') return finish(answer)
+      if (key.name === 'tab' || ['left', 'right', 'up', 'down'].includes(key.name ?? '')) {
+        answer = !answer
+        render()
+      }
+    }
+    stdin.on('keypress', onKey)
+    rl?.once('close', cancel)
+    signal?.addEventListener('abort', cancel, { once: true })
+    if (signal?.aborted) return cancel()
+    stdout.write(`\n${question}\n`)
+    render()
+  })
+  const confirmConsoleAction = async (
+    question: string, show?: () => void, options?: { signal?: AbortSignal; labels?: ChoiceLabels },
+  ): Promise<boolean> => {
     if (closed || restart || confirming || composer?.hasPendingQuestion() === true) return false
     if (composer === undefined && lineWaiter !== undefined) return false
     confirming = true
     try {
-      const signal = activeAbort?.signal
-      show()
-      // Only a fresh reply to this particular prompt can authorize the action.
-      const response = composer !== undefined
-        ? await composer.ask(question)
-        : await new Promise<string>((resolve) => {
-            const finish = ({ text }: Submission): void => {
-              signal?.removeEventListener('abort', cancel)
-              resolve(text)
-            }
-            const cancel = (): void => {
-              if (lineWaiter === finish) lineWaiter = undefined
-              finish(emptySubmission)
-            }
-            if (signal?.aborted) return cancel()
-            lineWaiter = finish
-            signal?.addEventListener('abort', cancel, { once: true })
-            rl?.setPrompt(`${question} `)
-            rl?.prompt()
-          })
-      if (closed || signal?.aborted) return false
-      return ['y', 'yes', 'т', 'так'].includes(response.trim().toLowerCase())
+      const signal = options?.signal ?? activeAbort?.signal
+      show?.()
+      if (signal?.aborted) return false
+      if (composer !== undefined) return (await composer.ask(question, true, signal, options?.labels)) === 'y' && signal?.aborted !== true && !closed
+      if (rl?.terminal === true) return await chooseWithoutComposer(question, signal, options?.labels)
+      say(dim(`${question} An interactive terminal is required for confirmation.`))
+      return false
     } finally {
       confirming = false
     }
   }
+  const approval = consoleApproval(confirmConsoleAction)
+  const confirmBrowserHandoff: ConfirmBrowserHandoff = (details, signal) => confirmConsoleAction(
+    'Continue browser work?',
+    () => {
+      say(`Browser Navigator · ${literalText(details.host)} · ${literalText(details.reason)}`)
+      say(dim('Complete this step in the browser, then return here and choose Continue.'))
+    },
+    { signal, labels: ['Cancel', 'Continue'] },
+  )
   const requestAgentRestart = (sessionId: string | undefined): void => {
     if (restart !== undefined) return
     const resumeRunId = sessionId !== undefined && currentSession?.meta.id === sessionId
@@ -5877,7 +5942,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   const rebootForChat = (sessionId: string | undefined) => canConfirmReboot
     ? async (reason: string): Promise<boolean> => {
         if (currentSession?.meta.id !== sessionId) return false
-        const allowed = await confirmConsoleAction('Restart Z1 and continue this task? [y/N]', () =>
+        const allowed = await confirmConsoleAction('Restart Z1 and continue this task?', () =>
           say(dim(`reboot · ${literalText(reason)}`)))
         if (!allowed || currentSession?.meta.id !== sessionId) return false
         requestAgentRestart(sessionId)
@@ -5892,7 +5957,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     const installer = createToolInstallSession({
       async confirm(proposal) {
         if (currentSession?.meta.id !== sessionId) return false
-        const allowed = await confirmConsoleAction('Install this tool and restart Z1 to continue? [y/N]', () => {
+        const allowed = await confirmConsoleAction('Install this tool and restart Z1 to continue?', () => {
           say(`Install ${literalText(proposal.name)}@${literalText(proposal.version)} in this workspace`)
           for (const line of proposal.capabilities.lines) say(`  ${literalText(line.replace(/\p{C}/gu, ' '))}`)
           if (proposal.smoke.skipped !== undefined) say(dim('  Runtime samples were skipped because the tool requests permissions.'))
@@ -6231,7 +6296,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           return
         }
         const versions = installation.versions.map(({ version }) => version).join(', ')
-        const approved = await confirmConsoleAction(`Uninstall ${name} from disk? [y/N]`, () =>
+        const approved = await confirmConsoleAction(`Uninstall ${name} from disk?`, () =>
           say(`  versions ${versions} · ${literalText(installation.path)}`))
         if (!approved) {
           say('tools · uninstall cancelled')
@@ -6357,8 +6422,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       }
       return
     }
-    const answer = await askLine(`delete session "${summary.name}" (${id})? [y/N]`)
-    if (!answer.trim().toLowerCase().startsWith('y')) {
+    const approved = await confirmConsoleAction(`Delete session "${literalText(summary.name)}" (${id})?`)
+    if (!approved) {
       say(dim('sessions · not deleted'))
       return
     }
@@ -6370,11 +6435,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     }
     pendingTitles.delete(id)
     if (currentSession?.meta.id === id) {
-      currentSession = undefined
-      history = []
-      lastContext = undefined
-      lastTokens = 0
-      forceCompact = false
+      forgetLiveConversation()
       refreshStatus()
     }
     say(`sessions · deleted "${summary.name}" · moved to .trash`)
@@ -6654,8 +6715,8 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       const target = resolved.summary
       // Destructive and irreversible from inside the chat (the directory moves
       // to `.trash`, but nothing here restores it), so it always asks first.
-      const answer = await askLine(`delete session "${target.name}" (${target.id})? [y/N]`)
-      if (!answer.trim().toLowerCase().startsWith('y')) {
+      const approved = await confirmConsoleAction(`Delete session "${literalText(target.name)}" (${target.id})?`)
+      if (!approved) {
         say(dim('sessions · not deleted'))
         return
       }
@@ -6668,11 +6729,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       }
       if (currentSession?.meta.id === target.id) {
         // The live transcript is gone: the next prompt starts a new session.
-        currentSession = undefined
-        history = []
-        lastContext = undefined
-        lastTokens = 0
-        forceCompact = false
+        forgetLiveConversation()
         refreshStatus()
       }
       say(`sessions · deleted "${target.name}" · moved to .trash`)
@@ -6707,11 +6764,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       if (archived && currentSession?.meta.id === resolved.summary.id) {
         // Archiving the live transcript takes it out of the list, so this
         // process stops writing to it; the next prompt starts a new session.
-        currentSession = undefined
-        history = []
-        lastContext = undefined
-        lastTokens = 0
-        forceCompact = false
+        forgetLiveConversation()
         refreshStatus()
         say(`sessions · archived "${resolved.summary.name}" · a new session starts with your next prompt`)
       } else {
@@ -7238,7 +7291,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
           toolState: tools,
           cwd: config.cwd,
           browser,
-          obscura,
+          ...(stdin.isTTY && stdout.isTTY ? { confirmBrowserHandoff } : {}),
           // The store may have failed to open: the section then names `.z1/`
           // only, instead of a transcript directory this process never saw.
           sessionRoot: sessions?.root,
@@ -7328,7 +7381,7 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     restoreTerminal()
     if (diagnosticBuffer.length > 0) stderrWrite(diagnosticBuffer)
     try {
-      await Promise.all([browser.close(), obscura.close()])
+      await browser.close()
     } finally {
       await runtime.close()
     }

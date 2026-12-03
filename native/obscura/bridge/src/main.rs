@@ -2,6 +2,7 @@ use obscura_browser::{BrowserContext, Page};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use url::Url;
 
@@ -9,7 +10,7 @@ use url::Url;
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Command {
     Open { url: String },
-    Snapshot,
+    Snapshot { offset: Option<NonZeroU64> },
     Click { selector: String },
     Fill { selector: String, value: String },
     Select { selector: String, value: String },
@@ -43,8 +44,10 @@ impl Session {
         page.process_pending_navigation()
             .await
             .map_err(|error| error.to_string())?;
-        if matches!(command, Command::Snapshot) {
-            let snapshot = page.evaluate_script(include_str!("snapshot.js"))?;
+        if let Command::Snapshot { offset } = command {
+            let offset = offset.unwrap_or(NonZeroU64::MIN);
+            let script = format!("({})({offset})", include_str!("snapshot.js"));
+            let snapshot = page.evaluate_script(&script)?;
             return Ok(json!({ "page": page_info(page), "snapshot": snapshot }));
         }
         let args = match command {
@@ -55,7 +58,7 @@ impl Session {
             Command::Select { selector, value } => {
                 json!({ "action": "select", "selector": selector, "value": value })
             }
-            Command::Open { .. } | Command::Snapshot => unreachable!(),
+            Command::Open { .. } | Command::Snapshot { .. } => unreachable!(),
         };
         let script = format!("({})({args})", include_str!("interact.js"));
         let result = page.evaluate_script(&script)?;
@@ -108,6 +111,53 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_continues_after_the_text_limit() {
+        let context = Arc::new(BrowserContext::new("test".into()));
+        let mut page = Page::new("fixture".into(), context.clone());
+        let prefix = format!("{}🟢", "a".repeat(7999));
+        let html = format!("<p>{prefix}</p><p>suffix</p><button>Go</button>");
+        let encoded: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
+        page.navigate(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let mut session = Session {
+            context,
+            page: Some(page),
+        };
+
+        let first = session
+            .run(Command::Snapshot { offset: None })
+            .await
+            .unwrap();
+        let first = &first["snapshot"];
+        assert_eq!(first["text"], prefix);
+        assert_eq!(first["textLimit"], 8000);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["nextOffset"], 8001);
+        assert_eq!(first["controls"].as_array().unwrap().len(), 1);
+
+        let offset = NonZeroU64::new(first["nextOffset"].as_u64().unwrap());
+        let rest = session.run(Command::Snapshot { offset }).await.unwrap();
+        let rest = &rest["snapshot"];
+        assert_eq!(rest["text"], " suffix Go");
+        assert_eq!(rest["offset"], 8001);
+        assert_eq!(rest["truncated"], false);
+        assert!(rest["nextOffset"].is_null());
+        assert!(rest.get("controls").is_none());
+
+        let exact = session
+            .run(Command::Snapshot {
+                offset: NonZeroU64::new(11),
+            })
+            .await
+            .unwrap();
+        let exact = &exact["snapshot"];
+        assert_eq!(exact["text"].as_str().unwrap().chars().count(), 8000);
+        assert_eq!(exact["truncated"], false);
+        assert!(exact["nextOffset"].is_null());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn snapshot_select_fill_and_click() {
         let context = Arc::new(BrowserContext::new("test".into()));
         let mut page = Page::new("fixture".into(), context.clone());
@@ -124,7 +174,10 @@ mod tests {
             context,
             page: Some(page),
         };
-        let initial = session.run(Command::Snapshot).await.unwrap();
+        let initial = session
+            .run(Command::Snapshot { offset: None })
+            .await
+            .unwrap();
         let controls = initial["snapshot"]["controls"].as_array().unwrap();
         assert_eq!(controls.len(), 3);
         session
@@ -147,7 +200,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let result = session.run(Command::Snapshot).await.unwrap();
+        let result = session
+            .run(Command::Snapshot { offset: None })
+            .await
+            .unwrap();
         assert!(result["snapshot"]["text"]
             .as_str()
             .unwrap()

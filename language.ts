@@ -1,27 +1,4 @@
-/**
- * The one system-prompt line that names the language of this turn's message.
- *
- * The SDK's core prompt says "reply in the user's language", and with a strong
- * model that is enough. With a small, fast one it is not: a turn that asked for
- * a tool in Ukrainian was answered in English, because the surrounding prompt,
- * the 28 tool descriptions and the tool's own output were all English and the
- * answer was long and technical. "The user's language" is an abstraction the
- * model has to resolve; naming it outright — twice, in one short line — costs
- * about thirty tokens and removes the resolution step entirely.
- *
- * Only script is inspected, never vocabulary: a language is named when its
- * alphabet is unmistakable, and nothing is claimed otherwise. Latin script is
- * deliberately left unnamed — English, Spanish, Polish and French share it, and
- * a wrong guess written into the prompt is worse than the rule it repeats. A
- * Cyrillic message is named Russian or Ukrainian only when it carries the
- * letters that separate them (`і/ї/є/ґ` versus `ы/э/ё/ъ`); a message with
- * neither, which is the common case for a short technical request, still gets a
- * line — it says the pair out loud instead of picking one and being wrong.
- *
- * Code is not prose: fenced blocks, inline code, URLs and paths are stripped
- * before counting, so a Cyrillic sentence about `git status` and
- * `C:\Users\…\file.ts` stays a Cyrillic sentence.
- */
+/** Detect a language from clear script evidence for the current turn. */
 
 /** Below this many letters in one script, a short message is not evidence. */
 const MIN_LETTERS = 4
@@ -127,17 +104,13 @@ export function detectLanguage(message: string): DetectedLanguage | undefined {
 }
 
 /**
- * The prompt line for this turn, or `undefined` when nothing can be claimed.
- *
- * It repeats the rule rather than replacing it: the SDK's `core.language`
- * section is what a session without this line still has.
+ * The guidance for this turn. Only name a language when the script supports
+ * it. Otherwise the model can infer the language from the user's prose.
  */
-export function languageHintText(message: string): string | undefined {
+export function languageHintText(message: string): string {
   const language = detectLanguage(message)
-  if (language === undefined) return undefined
-  const name = NAMES[language]
-  if (language === 'cyrillic') {
-    return `The user's most recent message is written in Cyrillic (${name}): reply in the same language they wrote, not the other one of the pair and not English.`
-  }
-  return `The user's most recent message is in ${name}: reply in ${name}, whatever language this prompt, the tool descriptions and any tool output are in.`
+  const replyLanguage = language === undefined || language === 'cyrillic'
+    ? 'the language of the user’s latest request'
+    : NAMES[language]
+  return `Write your first visible sentence, all progress updates, and the final answer in ${replyLanguage}. If the user requests a different reply language, use that language. Before using the first tool, write one short, natural sentence about the concrete next step for this request. For a direct reply, simply answer the user.`
 }

@@ -8,6 +8,6 @@
     "build:obscura": "cargo build --locked --release --manifest-path native/obscura/Cargo.toml -p z1-obscura"
   },
   "dependencies": {
-    "@playwright/mcp": "0.0.86"
+    "playwright": "1.66.0-alpha-2026-11-18"
   }
 }

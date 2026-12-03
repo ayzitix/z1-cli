@@ -126,7 +126,7 @@ const normalize = (value: unknown): { prefs: ToolPreferences; error?: string; fa
     }
     tools[name] = stamp === undefined ? { state } : { state, at: stamp }
   }
-  for (const [previous, current] of [['browser.open', 'browser.use'], ['research.sources', 'social.search']] as const) {
+  for (const [previous, current] of [['browser.open', 'browser.use'], ['browser.navigator', 'browser.use'], ['research.sources', 'social.search']] as const) {
     if (tools[previous] !== undefined) {
       tools[current] ??= tools[previous]
       delete tools[previous]
