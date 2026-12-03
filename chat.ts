@@ -298,8 +298,8 @@ interface Tail {
   status(text: string): void
   /** Transient row above the composer; `undefined` removes it. */
   activity(text: string | undefined): void
-  /** Append streamed text; every complete line is committed immediately. */
-  stream(text: string): void
+  /** Show the current uncommitted assistant row. */
+  previewAssistant(text: string): void
   /** Commit the open line, then `line` as its own row. */
   print(line: string): void
   /** Commit rows that can be laid out again when the terminal resizes. */
@@ -311,10 +311,8 @@ interface Tail {
   endTurn(text?: string): void
   readonly turnOpen: boolean
   printAssistant(text: string, start: boolean, copy?: AssistantCopy): void
-  /** Commit an open streamed line without adding a row of its own. */
+  /** Clear the uncommitted assistant row. */
   breakLine(): void
-  /** Commit whatever is buffered and repaint the last frame. */
-  flush(): void
   /** Repaint the composer (or, without one, the status line). */
   idle(): void
   /** Forget the cached frame, e.g. after a status change. */
@@ -2204,7 +2202,9 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       out.push(...layoutTranscriptLine(line, columns, colorEnabled,
         copyRows === undefined ? undefined : (row, copy) => copyRows.set(first + row, copy)))
     }
-    if (pending.length > 0) out.push(...layoutTranscriptLine(turnLine(pending), columns, colorEnabled))
+    if (pending.length > 0) {
+      out.push(...layoutTranscriptLine({ assistant: pending, framed: turnOpen, copy: false }, columns, colorEnabled))
+    }
     if (activityText !== undefined) out.push(...activityLines(columns))
     return { lines: out, headerRows }
   }
@@ -2364,13 +2364,16 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
       restoreCursor()
       return
     }
+    // The old spinner row can become the first preview row. Erase its old
+    // position before drawing the preview so renderActivity cannot erase text.
+    clearActivity()
     const columns = terminalColumns()
-    let rows = layoutTranscriptLine(turnLine(pending), columns, colorEnabled)
-    const available = Math.max(0, scrollBottom - outputRow + 1)
-    if (available === 0) {
-      restoreCursor()
-      return
+    let rows = layoutTranscriptLine({ assistant: pending, framed: turnOpen, copy: false }, columns, colorEnabled)
+    if (outputRow > scrollBottom) {
+      stdout.write(`\x1b[${String(scrollBottom)};1H\n`)
+      outputRow = scrollBottom
     }
+    const available = scrollBottom - outputRow + 1
     if (rows.length > available) rows = rows.slice(rows.length - available)
     pendingStart = outputRow
     let out = '\x1b[?7l'
@@ -2547,35 +2550,14 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     renderActivity()
   }
 
-  /** Everything up to the last newline leaves for the scrolling region. */
-  const takeComplete = (): string => {
-    const cut = pending.lastIndexOf('\n')
-    if (cut < 0) return ''
-    const head = pending.slice(0, cut + 1)
-    pending = pending.slice(cut + 1)
-    return head
-  }
-
-  const flush = (): void => {
-    stopTimer()
-    const head = takeComplete()
-    if (head.length > 0) writeText(head)
-    paint()
-  }
-
-  const stream = (text: string): void => {
-    if (text.length === 0) return
-    pending += text
-    if (text.includes('\n')) {
-      flush()
-      return
-    }
-    if (!live) return
+  const previewAssistant = (text: string): void => {
+    if (!live || pending === text) return
+    pending = text
     if (timer === undefined) {
       // Coalesce deltas: one frame per ~25 ms, never one per token.
       timer = setTimeout(() => {
         timer = undefined
-        flush()
+        paint()
       }, 25)
       timer.unref?.()
     }
@@ -2583,9 +2565,8 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
 
   const print = (line: string): void => {
     if (needsSubagentGap && stripAnsi(line).trim() === '') needsSubagentGap = false
-    stopTimer()
-    const body = `${pending.length > 0 ? `${pending}\n` : ''}${line}\n`
-    pending = ''
+    breakLine()
+    const body = `${line}\n`
     if (!live) {
       stdout.write(body)
       return
@@ -2596,15 +2577,8 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
 
   const breakLine = (): void => {
     stopTimer()
-    if (pending.length === 0) return
-    const body = `${pending}\n`
     pending = ''
-    if (!live) {
-      stdout.write(body)
-      return
-    }
-    writeText(body)
-    paint()
+    clearPending()
   }
 
   const printRows = (rows: readonly TranscriptLine[]): void => {
@@ -2675,12 +2649,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   }
 
   const idle = (): void => {
-    stopTimer()
-    if (pending.length > 0) {
-      const body = `${pending}\n`
-      pending = ''
-      writeText(body)
-    }
+    breakLine()
     if (!live) {
       if (colorEnabled && statusText.length > 0) stdout.write(`${statusText}\n`)
       return
@@ -2971,7 +2940,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     live,
     status,
     activity,
-    stream,
+    previewAssistant,
     print,
     printRows,
     printUser,
@@ -2981,7 +2950,6 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     endTurn,
     get turnOpen() { return turnOpen },
     breakLine,
-    flush,
     idle,
     repaint,
     clear,
@@ -3096,6 +3064,7 @@ interface MarkdownPrinter {
 
 const createMarkdownPrinter = (
   emit: (line: string, copy?: AssistantCopy) => void, columnsForText = terminalColumns,
+  preview?: (text: string) => void,
 ): MarkdownPrinter => {
   let buffer = ''
   let inFence = false
@@ -3356,8 +3325,10 @@ const createMarkdownPrinter = (
         buffer = buffer.slice(cut + 1)
         handle(line)
       }
+      preview?.(buffer)
     },
     flush(): void {
+      preview?.('')
       if (buffer.length > 0) {
         handle(buffer)
         buffer = ''
@@ -3501,7 +3472,7 @@ const createProgress = (tail: Tail, mode: ViewMode, toolOrdinal?: (name: string)
     }
     tail.printAssistant(line, first, copy)
   }
-  markdown = createMarkdownPrinter(emit, textColumns)
+  markdown = createMarkdownPrinter(emit, textColumns, tail.previewAssistant)
 
   const print = (line: string): void => {
     markdown?.flush()
@@ -4419,12 +4390,23 @@ const runTurn = async (
   progress.working('Thinking…')
 
   let streamed = false
+  let modelText = ''
+  let modelStopReason: unknown
   // One sanitizer per turn: every streamed delta and the final text pass
   // through it, so a block split across chunks cannot reach the screen or the
   // saved transcript. Ordinary prose is returned immediately; only a markup
   // candidate buffers.
   const sanitizer = createOutputSanitizer()
   let visible = ''
+  const showModelText = (chunk: string): void => {
+    if (chunk.length === 0) return
+    streamed = true
+    modelText += chunk
+    const clean = sanitizer.push(chunk)
+    if (clean.length === 0) return
+    visible += clean
+    progress.stream(clean)
+  }
   // The one writer this turn logs through: one file per function, one file
   // per graph node (`loop/1/chat`, `loop/1/toolMap/0/mapCall`, ...), named
   // from the event path itself. `Z1_TURN_LOGS=off` and an unresolvable
@@ -4456,15 +4438,20 @@ const runTurn = async (
           // reaches the UI, and a skipped event is the one an investigation
           // needs most.
           turnLog(event)
-          if (event.type === 'node.stream' && event.port === 'text' && event.path.endsWith('/chat')) {
-            streamed = true
-            const chunk = typeof event.chunk === 'string' ? event.chunk : ''
-            if (chunk.length === 0) return
-            const clean = sanitizer.push(chunk)
-            if (clean.length === 0) return
-            visible += clean
-            progress.event({ ...event, chunk: clean } as RunEvent)
-            return
+          if ('path' in event && event.path.endsWith('/chat')) {
+            if (event.type === 'node.started') {
+              modelText = ''
+              modelStopReason = undefined
+            } else if (event.type === 'node.stream' && event.port === 'text') {
+              if (typeof event.chunk === 'string') showModelText(event.chunk)
+              return
+            } else if (event.type === 'node.completed') {
+              const finalText = event.outputs['text']
+              if (typeof finalText === 'string' && finalText.startsWith(modelText)) {
+                showModelText(finalText.slice(modelText.length))
+              }
+              modelStopReason = event.outputs['stopReason']
+            }
           }
           progress.event(event)
         },
@@ -4489,8 +4476,8 @@ const runTurn = async (
   // instead of throwing for a failed node, so the row must record it.
   runtime.journal.updateRun(runId, { status: result.status, updatedAt: Date.now() })
 
-  // A completed run's answer was streamed; print it only when nothing arrived
-  // (a provider without streaming, or a mock that answers in one shot).
+  // Chat completions reconcile the streamed text above. Keep the graph output
+  // as a fallback when neither chat events nor text reached the console.
   activeAbort = undefined
   const rest = sanitizer.flush()
   if (rest.length > 0) {
@@ -4547,6 +4534,9 @@ const runTurn = async (
     progress.print(toolsEnabled ? reply.notice : dim(reply.notice))
   }
   const output = reply.text
+  if (result.status === 'completed' && !handOff && modelStopReason === 'length') {
+    progress.print(yellow('Response reached the model output limit. Say "continue" to resume.'))
+  }
 
   progress.settle(result.status, result.error)
   // The turn is over; a live background child keeps its row through the
