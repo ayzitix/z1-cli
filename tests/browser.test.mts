@@ -18,10 +18,14 @@ for (const value of ['file:///tmp/page', 'javascript:alert(1)', 'https://u:p@exa
 assert.deepEqual(parseBrowserCommand({ action: 'resize', width: 390, height: 844 }), {
   action: 'resize', width: 390, height: 844,
 })
+assert.deepEqual(parseBrowserCommand({ action: 'resize', viewport: { width: 390, height: 844 } }), {
+  action: 'resize', width: 390, height: 844,
+})
+assert.throws(() => parseBrowserCommand({ action: 'resize', viewport: { height: 844 } }), /resize is missing width/)
 assert.throws(() => parseBrowserCommand({ action: 'resize', width: 3.5, height: 844 }), /width must be an integer/)
 assert.throws(() => parseBrowserCommand({
   action: 'resize', height: 1000, level: 'warning', expression: 'location.reload()',
-}), /resize is missing width.*"action":"resize","width":1280,"height":800/)
+}), /resize is missing width.*"viewport":\{"width":1280,"height":800\}/)
 assert.throws(() => parseBrowserCommand({ action: 'resize', width: 1280 }), /resize is missing height/)
 assert.deepEqual(parseBrowserCommand({ action: 'tabs', tabAction: 'select', index: 0 }), { action: 'tabs', tabAction: 'select', index: 0 })
 assert.throws(() => parseBrowserCommand({ action: 'browser_run_code_unsafe' }), /requires one of/)
@@ -49,6 +53,26 @@ await tools.reload()
 assert.ok((await guarded.list()).every(tool => tool.name !== 'browser.use'))
 assert.ok((await guarded.list()).every(tool => tool.name !== 'browser.navigator'))
 await browser.close()
+
+let timeoutCloses = 0
+const timing = new BrowserSession(process.cwd(), async () => ({
+  closed: new AbortController().signal,
+  async execute(command) {
+    if (command.action === 'evaluate') return new Promise<never>(() => {})
+    return { action: command.action }
+  },
+  async focus() { return { url, title: 'Fixture' } },
+  async info() { return { url, title: 'Fixture' } },
+  async close() { timeoutCloses++ },
+}))
+await assert.rejects(timing.execute({ action: 'open', url, timeoutMs: 0 }), /timeoutMs must be an integer/)
+await timing.execute({ action: 'open', url })
+await assert.rejects(timing.execute({ action: 'evaluate', expression: 'new Promise(() => {})', timeoutMs: 20 }),
+  /evaluate timed out after 20 ms/)
+assert.deepEqual(await timing.execute({ action: 'status' }), { status: 'closed' })
+assert.equal(timeoutCloses, 1)
+assert.deepEqual(await timing.execute({ action: 'open', url }), { action: 'open' })
+await timing.close()
 
 const navigatorSchema = browserToolSchemas[0]
 const navigator = new BrowserSession()
@@ -111,7 +135,9 @@ assert.deepEqual(await result, {
   status: 'resumed', browser: 'browseros-neo', page: { url: 'https://example.com/account', title: 'Account' },
 })
 assert.deepEqual(await withHandoff.call(navigatorSchema.name, { action: 'snapshot' }), { action: 'snapshot', signedIn: true })
-assert.deepEqual(await visible.execute({ action: 'status' }), { status: 'ready', visible: true })
+assert.deepEqual(await visible.execute({ action: 'status' }), {
+  status: 'ready', visible: true, page: { url: 'https://example.com/account', title: 'Account' },
+})
 closed.abort()
 await assert.rejects(visible.execute({ action: 'reload' }), /Neo is closed.*"action":"open","url"/)
 assert.equal(launched, 1)

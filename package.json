@@ -5,6 +5,7 @@
   "description": "Local terminal UI for the z1 graph agent",
   "license": "MIT",
   "scripts": {
+    "build:phrona": "node native/phrona/build.mjs",
     "build:obscura": "cargo build --locked --release --manifest-path native/obscura/Cargo.toml -p z1-obscura"
   },
   "dependencies": {

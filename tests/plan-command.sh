@@ -77,7 +77,6 @@ PY
 
 env_args=(
   "Z1_MODEL=mock/mock-1"
-  "Z1_WEB_AUTOSTART=off"
   "Z1_MODULES_DIR=${Z1_MODULES_DIR:-$HOME/.local/share/z1/modules}"
 )
 

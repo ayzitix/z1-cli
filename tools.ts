@@ -13,6 +13,7 @@ import { listWorkspaceSkills, SKILL_MARKER } from './skills.ts'
 import { windowToolSchemas } from './images.ts'
 import { browserToolSchemas } from './browser.ts'
 import { rebootSchema } from './reboot.ts'
+import { listPhronaTools, phronaToolSchemas } from './phrona-search.ts'
 
 const main = async (): Promise<void> => {
   const config = loadRuntimeConfig({ cwd: process.cwd(), env: process.env })
@@ -26,8 +27,8 @@ const main = async (): Promise<void> => {
     const handle = await runtime.beginRun({ approval, skills: emptySkillSurface() })
     try {
       const store = new ToolStore(
-        () => handle.services.tools.list(),
-        [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, rebootSchema],
+        () => listPhronaTools(handle.services.tools),
+        [subagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...phronaToolSchemas, rebootSchema],
         () => listWorkspaceSkills(config.cwd),
       )
       const snapshot = await store.reload()

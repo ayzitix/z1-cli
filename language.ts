@@ -107,10 +107,14 @@ export function detectLanguage(message: string): DetectedLanguage | undefined {
  * The guidance for this turn. Only name a language when the script supports
  * it. Otherwise the model can infer the language from the user's prose.
  */
-export function languageHintText(message: string): string {
+export function turnLanguageInstruction(message: string): string {
   const language = detectLanguage(message)
   const replyLanguage = language === undefined || language === 'cyrillic'
-    ? 'the language of the user’s latest request'
+    ? 'the language of the user’s latest request, using earlier user messages for short or ambiguous replies'
     : NAMES[language]
-  return `Write your first visible sentence, all progress updates, and the final answer in ${replyLanguage}. If the user requests a different reply language, use that language. Before using the first tool, write one short, natural sentence about the concrete next step for this request. For a direct reply, simply answer the user.`
+  return `Write your first visible sentence, all progress updates, and the final answer in ${replyLanguage}. If the user requests a different reply language, use that language. Keep this same language after every tool result and through debugging, even if tool output or earlier assistant text is in English. Give the user brief findings rather than narrating tentative debugging thoughts.`
+}
+
+export function languageHintText(message: string): string {
+  return `${turnLanguageInstruction(message)} Before using the first tool, write one short, natural sentence about the concrete next step for this request. For a direct reply, simply answer the user.`
 }

@@ -8,11 +8,10 @@ Prerequisites: `z1-sdk` at `~/Projects/z1-sdk` (or `Z1_SDK_REPO`), Node 24.9+,
 `git` for the session smoke, `python3` for the pty checks,
 and for the smokes an installed `com.z1.tools` in
 `${Z1_MODULES_DIR:-$HOME/.local/share/z1/modules}`.
-The smokes set `Z1_WEB_AUTOSTART=off`, so a test run never downloads SearXNG.
 
 From the repo root:
 ```bash
-~/Projects/z1-sdk/node_modules/.bin/tsx tests/web-service.test.mts
+~/Projects/z1-sdk/node_modules/.bin/tsx tests/phrona-search.test.mts
 ~/Projects/z1-sdk/node_modules/.bin/tsx tests/tool-state.test.mts
 ~/Projects/z1-sdk/node_modules/.bin/tsx tests/tool-inventory.test.mts
 ~/Projects/z1-sdk/node_modules/.bin/tsx tests/workspace-state.test.mts
@@ -31,22 +30,6 @@ tests/sigterm-restore.sh
 tests/view-density.sh
 tests/view-picker.sh
 ```
-
-`web-service.test.mts`: `~`/`Z1_WEB_DIR`/`XDG_DATA_HOME` resolution against the
-environment's `HOME`, the settings template (secret, loopback, `json` format, the
-pinned engine set), the health probe and its deadline, pid-file staleness, the
-install lock on a web dir that does not exist yet, `external`/`disabled`/
-`stopped`, and the `Z1_SEARX_STATE` hint the web module reads. Every request goes
-to an ephemeral local server: it never touches 8888 or the network.
-
-It also covers process identity (`searxng.json`, `/proc` start time and cmdline),
-stop refusal for a recycled pid, the live-owner lock rule (a live pid holds the
-lock however old the file looks, while a dead one is stale at once), log rotation
-at 5 MB with one generation kept, tarball SHA-256 verification, the download
-timeout, and the no-hang guarantee for `--once`. On the ownership side, `up` is
-published only for a verified pid while a stranger's healthy listener leaves the
-hint unset, and a verified start that times out writes a failure marker so
-`webSearchStatus` answers `failed` instead of `starting` forever.
 
 `session-root.test.mts`: the prompt's session root, resolved read-only.
 It defaults to `.z1/transcripts/`, with overrides and fallback handled by
@@ -200,9 +183,7 @@ the input slot instead of typing.
 Not covered: prompt↔wire agreement, history/seed, the full `/tools` and
 `/sessions` grammar matrices, composer editing, foreign-cwd refusal and corrupt
 session metadata, and the `uncaughtException`/`unhandledRejection` handlers (they
-share `restoreTerminal` but the suite cannot inject a crash). Also not covered: a
-real SearXNG install/start (needs ~120 MB and port 8888) — that is an end-to-end
-check, not a unit test.
+share `restoreTerminal` but the suite cannot inject a crash). Phrona source builds and live searches are checked separately.
 
 For `/view` specifically, the fake provider reproduces the live event order
 (`mapInput` → `mapCall`, sequentially) but not real provider streaming quirks,

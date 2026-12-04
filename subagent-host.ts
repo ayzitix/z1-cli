@@ -46,6 +46,7 @@ import type {
 } from './sdk.ts'
 import type { ToolSchema, ToolSnapshot } from './tool-state.ts'
 import { BrowserSession, browserToolSchemas } from './browser.ts'
+import { phronaToolSchemas, withPhronaSearch } from './phrona-search.ts'
 import { windowToolSchemas, withWindowScreenshot } from './images.ts'
 import { rebootSchema, withReboot } from './reboot.ts'
 
@@ -215,6 +216,7 @@ export async function composeSubagentService(
   const launchTools = [
     ...windowToolSchemas,
     ...browserToolSchemas,
+    ...phronaToolSchemas,
     ...(options.confirmReboot === undefined ? [] : [rebootSchema]),
   ].filter(schema => inventory.enabled.some(available => available.name === schema.name))
   // Calls of one turn can overlap (the parent may delegate twice), and the
@@ -300,7 +302,9 @@ export async function composeSubagentService(
         enabled: windowToolSchemas.some(schema => launchTools.includes(schema)),
       })
       const interactive = browser?.withTools(screenshot, capabilities) ?? screenshot
-      const services = withReboot(interactive, run.services.llm,
+      const web = phronaToolSchemas.some(schema => launchTools.includes(schema))
+        ? withPhronaSearch(interactive, signal) : interactive
+      const services = withReboot(web, run.services.llm,
         launchTools.includes(rebootSchema) ? options.confirmReboot : undefined, options.isRestarting)
       return {
         registry: run.registry,

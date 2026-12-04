@@ -41,7 +41,6 @@ trap cleanup EXIT INT TERM
 
 env_args=(
   "Z1_MODEL=mock/mock-1"
-  "Z1_WEB_AUTOSTART=off"
   "Z1_MODULES_DIR=${Z1_MODULES_DIR:-$HOME/.local/share/z1/modules}"
 )
 
@@ -212,7 +211,6 @@ FAKE_ENV=(
   "Z1_MODEL=fake/fake-1"
   "FAKE_API_KEY=x"
   "Z1_PROVIDERS=[{\"id\":\"fake\",\"envKey\":\"FAKE_API_KEY\",\"baseURL\":\"http://127.0.0.1:$PORT/v1\"}]"
-  "Z1_WEB_AUTOSTART=off"
   "Z1_MODULES_DIR=${Z1_MODULES_DIR:-$HOME/.local/share/z1/modules}"
 )
 
@@ -285,7 +283,7 @@ FAIL_PORT="$(cat "$tmp/fail-port")"
     env Z1_VIEW=medium Z1_PINNED=off "Z1_MODEL=fake/fake-1" "FAKE_API_KEY=x" \
     "Z1_PROVIDERS=[{\"id\":\"fake\",\"envKey\":\"FAKE_API_KEY\",\"baseURL\":\"http://127.0.0.1:$FAIL_PORT/v1\"}]" \
     "Z1_VIEW_FILE=$tmp/fail-view.json" "Z1_DB=$tmp/fail.db" "Z1_TOOLS_FILE=$tmp/fail-tools.json" \
-    "Z1_WEB_AUTOSTART=off" "Z1_MODULES_DIR=${Z1_MODULES_DIR:-$HOME/.local/share/z1/modules}" \
+    "Z1_MODULES_DIR=${Z1_MODULES_DIR:-$HOME/.local/share/z1/modules}" \
     "$TSX" "$CHAT" ) || {
   echo "FAIL: the failure pty run did not exit" >&2
   exit 1

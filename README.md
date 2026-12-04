@@ -124,16 +124,22 @@ Playwright library that drives Neo.
 | Action | Arguments and behavior |
 | --- | --- |
 | `open` | Pass an HTTP(S) `url`. New sessions are headless by default. Set `headless: false` for a visible window or `devtools: true` for Chromium DevTools. |
-| `status` | Check whether Neo is ready, closed, or in a manual handoff without launching a browser. |
+| `status` | Check whether Neo is ready, closed, or in a manual handoff without launching a browser. If ready, report the active page and any navigation error. |
 | `navigate`, `back`, `forward`, `reload` | Work in the current tab without changing the browser profile. Pass `url` for `navigate`. |
 | `snapshot` | Read text and CSS selectors. Each call returns up to 8,000 characters. If `truncated` is true, pass `nextOffset` as `offset` to read the rest. |
 | `click`, `fill`, `type`, `select`, `press` | Use a recent CSS `selector` or `target`. Pass `value` for fill/select, `text` for type, or a `key` for press. |
 | `tabs` | List, open, select, or close tabs with `tabAction`. Pass `index` for selection and optionally `url` for a new tab. |
-| `resize` | Set the viewport with `width` and `height`. In a visible session, also resize the browser window. |
+| `resize` | Set the viewport with `viewport: { width, height }`. In a visible session, also resize the browser window. |
 | `console`, `network`, `evaluate` | Inspect recent console or network activity, or run `expression` in the current page. |
 | `screenshot` | Use when the snapshot omits needed details or the task depends on layout or appearance. Saves a PNG to `.z1/screenshots/` and attaches it for a vision model. |
 | `handoff` | In an interactive main chat, pass a `reason` and optionally a `url` for a manual step. Finish in the visible browser and select **Continue** in Z1. |
 | `close` | End the current browser session and keep the main workspace profile. |
+
+The overall deadline is 30 seconds per call, or 180 seconds for `open` so
+the first call can install Neo. Set `timeoutMs` to override this deadline.
+If it expires during a page action, Z1 closes the browser to stop that action.
+Use `status` to check the session and reopen the page if needed. Manual
+handoff has a separate four-minute limit.
 
 A handoff from headless mode reopens the URL in a visible browser with the
 same main workspace profile.
@@ -326,16 +332,13 @@ repo.
   declined rather than blocking.
 - **Background processes**: tools installed from modules (including background
   process control) are surfaced like any other tool call.
-- **Web backend**: `/web` reports the SearXNG state and `Z1_SEARX_STATE` says
-  `up` only for a process z1 started and verified (`searxng.json` identity); a
-  listener z1 cannot claim is left to the module's own `/healthz` probe. A
-  verified start that never answers leaves a failure marker, so `/web status`
-  says `failed` instead of `starting` for as long as the process lives. The
-  backend runs in z1's process tree; a parent watchdog stops it when z1 exits
-  (including a force kill), and `/web down` kills the whole tree. On Windows,
-  provisioning needs `uv` on PATH and `Z1_PYTHON` pointing at a Python 3.10+
-  executable; z1 writes the `pwd` shim and skips the tarball's Apache template
-  symlink automatically.
+- **Web search**: `web.search` runs the locally compiled Phrona command for
+  each query. Build it once with `/web build` or `npm run build:phrona` in the
+  CLI checkout. The build uses the pinned Phrona v0.3.1 source and Cargo lockfile.
+  Windows builds require Rust, Git, the Visual Studio C++ workload, CMake,
+  libclang, and NASM on PATH. Set `LIBCLANG_PATH` if libclang is outside the
+  standard LLVM installation. Use `/web status` or `web.status` to check the
+  install. Search works without a running daemon. [Phrona source](https://github.com/alvaro-co/phrona/tree/6cfe79652bd848e35f30bf55c44802c6715a9587).
 - **Tool control**: `/tools` opens a picker over the composer, styled like the
   slash menu. Use `↑`/`↓` to select, `Enter` to toggle availability, `Delete`
   to request uninstall, and `Esc` to close. Disabling a tool saves a preference

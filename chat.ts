@@ -68,10 +68,9 @@ import {
   projectContextText,
 } from './project-context.ts'
 import { probableSessionRoot } from './session-root.ts'
-import { detectLanguage, languageHintText } from './language.ts'
+import { detectLanguage, languageHintText, turnLanguageInstruction } from './language.ts'
 import { mathScript, terminalMath, textColor } from './rich-text.ts'
-import { ensureWebSearch, stopWebSearch, webSearchStatus } from './web-service.ts'
-import type { WebStatus } from './web-service.ts'
+import { buildPhrona, listPhronaTools, phronaStatus, phronaToolSchemas, withPhronaSearch } from './phrona-search.ts'
 import { restArguments, splitCommandAndPrompt, splitUnknownCommand } from './input.ts'
 import { clip, displayCells, fit, splitCellRange, stripAnsi } from './width.ts'
 import { copyText } from './clipboard.ts'
@@ -2194,23 +2193,43 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   let bodyHeight = 0
   let pinnedRows: string[] = []
   let nativeTrayLines: string[] = []
-  let visibleCopyRows = new Map<number, CopyTextRow>()
-  let selection: { anchor: number; focus: number; rows: string[]; copyRows: Map<number, CopyTextRow> } | undefined
+  type PinnedTranscript = { lines: string[]; headerRows: number; copyRows: Map<number, CopyTextRow> }
+  let pinnedTranscript: PinnedTranscript | undefined
+  let pinnedStart = 0
+  let pinnedVisibleRows = 0
+  let selection: { anchor: number; focus: number; row: number; column: number; transcript: PinnedTranscript } | undefined
+  let selectionScrollTimer: ReturnType<typeof setTimeout> | undefined
+  let selectionScrollDirection = 0
   let clipboardWrite = Promise.resolve()
 
-  const selectedRows = (current: NonNullable<typeof selection>, columns: number) => {
+  const stopSelectionScroll = (): void => {
+    clearTimeout(selectionScrollTimer)
+    selectionScrollTimer = undefined
+    selectionScrollDirection = 0
+  }
+
+  const cancelSelection = (): void => {
+    stopSelectionScroll()
+    selection = undefined
+  }
+
+  const selectionCell = (column: number, row: number, columns: number): number =>
+    (pinnedStart + Math.max(0, Math.min(row, pinnedVisibleRows - 1))) * columns +
+    Math.max(0, Math.min(column, columns - 1))
+
+  const selectedRows = (current: NonNullable<typeof selection>, columns: number, firstVisible = 0, endVisible = Infinity) => {
     const start = Math.min(current.anchor, current.focus)
     const end = Math.max(current.anchor, current.focus)
     const first = Math.floor(start / columns)
     const last = Math.floor(end / columns)
     const selected = []
-    for (let row = first; row <= last; row++) {
-      const copy = current.copyRows.get(row)
+    for (let row = Math.max(first, firstVisible); row <= last && row < endVisible; row++) {
+      const copy = current.transcript.copyRows.get(row)
       if (copy === undefined) continue
       const from = Math.max(copy.start, row === first ? start % columns : 0)
       const to = Math.min(copy.end, row === last ? end % columns + 1 : columns)
       if (to <= from && !(row > first && row < last && copy.start === copy.end)) continue
-      const cells = splitCellRange(current.rows[row] ?? '', from, to)
+      const cells = splitCellRange(current.transcript.lines[row] ?? '', from, to)
       const text = copy.table ? cells[1].split('│').map(cell => cell.trim()).filter(Boolean).join('\t') : cells[1].trimEnd()
       selected.push({ row, cells, text })
     }
@@ -2259,7 +2278,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     enterAppScreen()
     const rows = terminalRows()
     const columns = terminalColumns()
-    if (rows !== lastRows || columns !== lastColumns) selection = undefined
+    if (rows !== lastRows || columns !== lastColumns) cancelSelection()
     const frameData = buildFrame()
     let lines = frameData.lines
     let cursorLine = frameData.cursorLine
@@ -2273,8 +2292,16 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     const trayTop = rows - height + 1
     const body = Math.max(0, trayTop - 1)
     bodyHeight = body
-    const copyRows = new Map<number, CopyTextRow>()
-    const { lines: all, headerRows } = pinnedLines(columns, process.platform === 'win32' ? copyRows : undefined)
+    // Snapshot the transcript while dragging. The viewport can move over those
+    // same rows even as a live response adds or reflows text underneath it.
+    if (selection !== undefined) pinnedTranscript = selection.transcript
+    else {
+      const copyRows = new Map<number, CopyTextRow>()
+      pinnedTranscript = {
+        ...pinnedLines(columns, process.platform === 'win32' ? copyRows : undefined), copyRows,
+      }
+    }
+    const { lines: all, headerRows } = pinnedTranscript
     const maxOffset = maxScrollOffset(all.length, body)
     viewOffset = Math.max(0, Math.min(viewOffset, maxOffset))
     const end = all.length - viewOffset
@@ -2285,23 +2312,21 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
     // Once the live transcript reaches the banner, retire the whole box.
     // Keep it in scrollback so scrolling to the top still shows the full box.
     const start = viewOffset === 0 && firstRow > 0 && firstRow < headerRows ? headerRows : firstRow
+    pinnedStart = start
+    pinnedVisibleRows = Math.min(windowRows, Math.max(0, all.length - start))
     const next: string[] = []
-    visibleCopyRows = new Map()
     for (let index = 0; index < body; index += 1) {
       let text = index < windowRows ? (all[start + index] ?? '') : ''
-      const copy = index < windowRows ? copyRows.get(start + index) : undefined
-      if (copy !== undefined) visibleCopyRows.set(index, copy)
       if (gap === 1 && index === body - 1) {
         text = clip(dim(`── ↓ ${String(viewOffset)} more lines · PgDn or Esc to return ──`), columns)
       }
       next.push(whiteChatRow(text))
     }
     if (selection !== undefined) {
-      // Keep the selected text stable while the agent is streaming output.
-      for (let row = 0; row < body; row++) next[row] = selection.rows[row] ?? ''
+      selection.focus = selectionCell(selection.column, selection.row, columns)
       if (selection.anchor !== selection.focus) {
-        for (const { row, cells: [before, text, after] } of selectedRows(selection, columns)) {
-          if (row < body) next[row] = `${before}\x1b[7m${text}\x1b[0m${after}`
+        for (const { row, cells: [before, text, after] } of selectedRows(selection, columns, start, start + pinnedVisibleRows)) {
+          next[row - start] = whiteChatRow(`${before}\x1b[7m${text}\x1b[0m${after}`)
         }
       }
     }
@@ -2737,7 +2762,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
    */
   const clear = (): void => {
     needsSubagentGap = false
-    selection = undefined
+    cancelSelection()
     if (!live) return
     if (pinned) {
       history = []
@@ -2884,6 +2909,7 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
   }
 
   const erase = (): void => {
+    cancelSelection()
     if (!live) return
     if (pinned) {
       // Leaving the alternate screen restores the normal buffer (and whatever
@@ -2951,18 +2977,22 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
 
   const select: MouseSelection = (phase, column, row) => {
     const columns = lastColumns
-    if (!pinned || columns <= 0 || bodyHeight <= 0 || !Number.isSafeInteger(column) || !Number.isSafeInteger(row)) return
-    if (phase === 'start' && (row < 0 || row >= bodyHeight)) return
-    const cell = Math.max(0, Math.min(row, bodyHeight - 1)) * columns + Math.max(0, Math.min(column, columns - 1))
+    if (!pinned || columns <= 0 || pinnedVisibleRows <= 0 || !Number.isSafeInteger(column) || !Number.isSafeInteger(row)) return
+    const cell = selectionCell(column, row, columns)
     if (phase === 'start') {
-      selection = { anchor: cell, focus: cell, rows: pinnedRows.slice(0, bodyHeight), copyRows: visibleCopyRows }
+      if (row < 0 || row >= pinnedVisibleRows || pinnedTranscript === undefined) return
+      cancelSelection()
+      selection = { anchor: cell, focus: cell, row, column, transcript: pinnedTranscript }
       return
     }
     if (selection === undefined) return
     const current = selection
     current.focus = cell
+    current.row = row
+    current.column = column
     if (phase === 'end') {
-      selection = undefined
+      cancelSelection()
+      if (viewOffset > 0) viewOffset += pinnedLines(columns).lines.length - current.transcript.lines.length
       if (current.anchor !== cell) {
         const text = selectedRows(current, columns).map(row => row.text).join('\r\n')
         if (text.trim().length > 0) {
@@ -2970,6 +3000,32 @@ const createTail = (options: { live?: boolean; pinned?: boolean } = {}): Tail =>
             await copyText(text)
             composer?.note('Text copied', 1000, 'border')
           }).catch(() => composer?.note('Could not copy text', 1000, 'border'))
+        }
+      }
+    } else {
+      const lastBodyRow = bodyHeight - 1 - (viewOffset > 0 && bodyHeight > 3 ? 1 : 0)
+      const direction = row <= 0 ? 1 : row >= lastBodyRow ? -1 : 0
+      if (direction !== selectionScrollDirection) {
+        stopSelectionScroll()
+        if (direction !== 0) {
+          selectionScrollDirection = direction
+          const started = performance.now()
+          const schedule = (): void => {
+            // Scroll one row at a time. Holding at the edge gradually halves
+            // the delay, with a cap to keep the text readable while selecting.
+            const delay = 92 - 46 * Math.min(1, (performance.now() - started) / 1600)
+            selectionScrollTimer = setTimeout(() => {
+              if (selection === undefined) return stopSelectionScroll()
+              const max = maxScrollOffset(selection.transcript.lines.length, bodyHeight)
+              const next = Math.max(0, Math.min(max, viewOffset + direction))
+              if (next === viewOffset) return stopSelectionScroll()
+              viewOffset = next
+              renderPinned()
+              if (selectionScrollDirection === direction) schedule()
+            }, delay)
+            selectionScrollTimer.unref()
+          }
+          schedule()
         }
       }
     }
@@ -4009,15 +4065,13 @@ const COMMANDS: readonly CommandSpec[] = [
     ],
   },
   { name: '/compact', section: 'Model & context', description: 'Summarize context before the next turn' },
-  // Same shape as `/tools`: no `args`, so Enter runs the bare status instead of
-  // completing. `handleWeb` (a plain handler) parses the three verbs.
   {
     name: '/web',
     section: 'Workspace',
-    description: 'Manage web search (SearXNG)',
-    usage: '/web [status|start|down]',
+    description: 'Check or build the Phrona web search tool',
+    usage: '/web [status|build]',
     rest: true,
-    help: ['status (default) · start (installs once) · down'],
+    help: ['status (default) · build from the pinned Phrona sources'],
   },
   {
     name: '/window',
@@ -4201,11 +4255,11 @@ const runTurn = async (
   const tools =
     options.toolState ??
     new ToolStore(
-      () => handle.services.tools.list(),
-      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
+      () => listPhronaTools(handle.services.tools),
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...phronaToolSchemas, ...(options.confirmReboot === undefined ? [] : [rebootSchema])],
       () => listWorkspaceSkills(options.cwd ?? process.cwd()),
     )
-  const snapshot = await tools.reload(() => handle.services.tools.list())
+  const snapshot = await tools.reload(() => listPhronaTools(handle.services.tools))
   const enabledSchemas = snapshot.enabledSchemas
   if (!snapshot.inventoryKnown) {
     // Reported in the prompt as "inventory unknown" rather than "no tools".
@@ -4346,7 +4400,7 @@ const runTurn = async (
     signal: controller.signal, artifacts: handle.services.artifacts, vision,
     onResult: ok => { browserAttemptFailed = !ok },
   }, options.confirmBrowserHandoff)
-  const reboot = withReboot(interactiveTools, handle.services.llm, options.confirmReboot, options.isRestarting)
+  const reboot = withReboot(withPhronaSearch(interactiveTools, controller.signal), handle.services.llm, options.confirmReboot, options.isRestarting)
   const serviceTools = tools.guard(reboot.tools)
 
   // The project's own rules, read on every turn on purpose: the system prompt is
@@ -4464,7 +4518,20 @@ const runTurn = async (
       registry: handle.registry,
       services: {
         ...handle.services,
-        llm: reboot.llm,
+        llm: {
+          chat(request, onDelta) {
+            if (request.messages.at(-1)?.role !== 'tool') return reboot.llm.chat(request, onDelta)
+            // Tool results can dominate the recent context. Restate the current
+            // turn's language at the point where the assistant resumes writing.
+            return reboot.llm.chat({
+              ...request,
+              messages: [
+                ...request.messages,
+                { role: 'system', content: turnLanguageInstruction(userRequest) },
+              ],
+            }, onDelta)
+          },
+        },
         // The same snapshot the prompt was built from: `list()` does no RPC and
         // `call()` re-reads the overlay, so a cross-session revocation still
         // applies mid-turn while the advertised set stays frozen. The subagent
@@ -4869,17 +4936,14 @@ const oneShot = async (
   const progress = createProgress(tail, view.mode)
   if (view.error !== undefined) progress.print(dim(view.error))
   progress.print(`› ${question}`)
-  // Same background provisioning as the interactive loop. Diagnostics go to
-  // stderr here: a one-shot run's stdout is the answer and may be piped.
-  void ensureWebSearch({ onLine: line => console.error(dim(line)) })
   // Without a terminal an approval would block forever, so it is declined and
   // reported instead of silently hanging the run.
   const handle = await runtime.beginRun({ approval: quietApproval(progress), model, skills: emptySkillSurface() })
   const browser = new BrowserSession(config.cwd)
   try {
     const toolState = new ToolStore(
-      () => handle.services.tools.list(),
-      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas],
+      () => listPhronaTools(handle.services.tools),
+      [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...phronaToolSchemas],
       () => listWorkspaceSkills(config.cwd),
     )
     if (split !== undefined) {
@@ -5100,14 +5164,14 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
       ...(probeInstall === undefined ? {} : { toolInstall: probeInstall }),
     })
     try {
-      return await probe.services.tools.list()
+      return await listPhronaTools(probe.services.tools)
     } finally {
       await probe.dispose()
     }
   }
   const tools = new ToolStore(
     probeTools,
-    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
+    [sessionSubagentToolSchema, ...windowToolSchemas, ...browserToolSchemas, ...phronaToolSchemas, ...(canConfirmReboot ? [rebootSchema] : [])],
     () => listWorkspaceSkills(config.cwd),
   )
   const toolOrdinal = (name: string): number | undefined => {
@@ -5157,13 +5221,6 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
   // A corrupt display preference has no security consequence: it resets to
   // medium and names the file once, unlike a corrupt tool policy.
   if (startup.error !== undefined) say(dim(startup.error))
-
-  // The web tools need a SearXNG backend. Provisioning it runs in the
-  // background: the banner is already printed and the prompt already accepts
-  // input, so a first install (or a failure) never delays the session. It
-  // prints at most one line — install progress, or why it could not start —
-  // and only when it actually did something.
-  void ensureWebSearch({ onLine: line => say(dim(line)) })
 
   /**
    * An unreadable overlay degrades the whole session's policy, so it is reported
@@ -6337,46 +6394,21 @@ const interactive = async (explicitModel: string | undefined, explicitView: View
     say(`tools · ${name} on`)
   }
 
-  /**
-   * One line for every `/web` answer: what the backend is, where, and why.
-   * `pid` is only for a process z1 started — an external `Z1_SEARX_URL` has no
-   * pid of ours to show.
-   */
-  const webLine = (status: WebStatus): string => {
-    const pid = status.managed && status.pid !== undefined ? ` · pid ${String(status.pid)}` : ''
-    return `web · ${status.url} · ${status.state}${pid} · ${status.detail}`
-  }
-
-  /**
-   * `/web` — the backend behind the web tools. `status` never changes anything;
-   * `start` is the same provisioning z1 fires on launch (an install on first
-   * use), so it also works after `down`; `down` stops only a verified process
-   * of ours and leaves the install in place.
-   */
   const handleWeb = async (line: string): Promise<void> => {
     const rest = line.slice('/web'.length).trim().toLowerCase()
-    const verb = rest === '' ? 'status' : rest
-    if (verb === 'status') {
-      say(webLine(await webSearchStatus()))
+    if (rest === '' || rest === 'status') {
+      say(phronaStatus())
       return
     }
-    if (verb === 'start') {
-      // Progress goes through `say` so a first install reports as it downloads,
-      // exactly like the launch-time provisioning does.
-      const status = await ensureWebSearch({ onLine: message => say(dim(message)) })
-      say(webLine(status))
-      if (status.state === 'disabled') {
-        say(dim('  Z1_WEB_AUTOSTART=off is set for this session; unset it to provision'))
-      }
-      return
-    }
-    if (verb === 'down') {
-      const status = await stopWebSearch()
-      say(webLine(status))
-      // A stopped backend is restarted by the next launch, so the session does
-      // not have to stay up or be restarted by hand.
-      if (status.managed && status.state === 'stopped') {
-        say(dim('  the next z1 launch starts it again · /web start now brings it back'))
+    if (rest === 'build' || rest === 'start') {
+      say('Building Phrona from source. The first build can take several minutes.')
+      try {
+        await buildPhrona()
+        say(phronaStatus())
+      } catch (error) {
+        const stderr = error instanceof Error && 'stderr' in error ? String(error.stderr) : ''
+        const detail = stderr.trim().split('\n').slice(-6).join('\n')
+        say(red(detail || 'Phrona build failed. Run npm run build:phrona in the Z1 CLI checkout for the build log.'))
       }
       return
     }
